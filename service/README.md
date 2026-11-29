@@ -1,36 +1,45 @@
 # NLP enrichment API service
 
-Single-file entry point for the ATRIUM NLP enrichment pipeline (issue
-[#8](https://github.com/ufal/atrium-nlp-enrich/issues/8)): upload ordered text
-lines — a table, a `.txt`, or a TEITOK file converted by flexiconv — get back enriched
-**TEITOK XML + named entities + paradata**. The four core
+Single-file entry point for the ATRIUM NLP enrichment pipeline: upload ordered text
+lines — a table, a `.txt`, or a TEITOK file converted by flexiconv — and get back enriched
+**TEITOK XML, named entities and paradata** (the run's provenance log). The four core
 stages (`manifest → udp → nt → stats`) always run. Keyword extraction is not part of this
-service (since 1.0.0): it is [atrium-keyword-extract](https://github.com/ufal/atrium-keyword-extract)'s
-`/extract_keywords`.
+service: it is [atrium-keyword-extract](https://github.com/ufal/atrium-keyword-extract)'s
+keyword-extract's keywords endpoint (`/extract_keywords`).
 
 ## Start
+
+**At a glance:**
+
+| Image                                          | CPU / GPU                            | Memory       | Volumes                                                                                                                   | Calls out to                                                                                     | Ready after                                                                       |
+|------------------------------------------------|--------------------------------------|--------------|---------------------------------------------------------------------------------------------------------------------------|--------------------------------------------------------------------------------------------------|-----------------------------------------------------------------------------------|
+| `ghcr.io/ufal/atrium-nlp-enrich-api:<version>` | CPU only; no model runs in the image | not measured | none needed; the compose file mounts `./data` at `/data`, and each request works under `TEMP/api_jobs/` (`API_JOBS_ROOT`) | LINDAT's UDPipe 2 and NameTag 3 (`UDPIPE_URL`, `NAMETAG_URL`) on every request; nothing at start | as soon as the process serves, since no model is loaded; the time is not measured |
 
 The published image first: it is what a deployment runs, and it needs no checkout.
 
 ```bash
-docker run --rm -p 8000:8000 ghcr.io/ufal/atrium-nlp-enrich-api:<version>   # e.g. 1.1.3-beta
-curl -s http://localhost:8000/ready                                           # 200 once ready
-# from a checkout:
-docker compose --profile api up -d
-# or in a virtual environment (development):
-./setup_api_service.sh                 # venv + deps + serve
-pip install -r requirements.txt -r service/requirements.txt
-python -m service.api                  # honours PORT/HOST; default 0.0.0.0:8000
+docker run -d --name atrium-nlp-enrich -p 8000:8000 ghcr.io/ufal/atrium-nlp-enrich-api:<version>   # 2.0.0-beta or later
+until curl -fsS http://localhost:8000/ready >/dev/null; do sleep 2; done
 ```
+
+From a checkout, with compose (`docker compose --profile api up -d`) or in a virtual environment, for development:
+
+```bash
+pip install -r requirements.txt -r service/requirements.txt
+python -m service.api                  # honours PORT/HOST; default 0.0.0.0:8000; leave it running
+```
+
+`./setup_api_service.sh` does both in one step: it creates the virtual environment, installs the dependencies and
+serves, so it does not return. Stop the container with `docker rm -f atrium-nlp-enrich`.
 
 Run from a virtual environment, the service needs no activation: the pipeline puts the
 environment's `bin` first for its stage scripts, and refuses with exit 3 (HTTP 500) when their
 `python3` lacks a package (see [Errors](#errors)).
 
-Smoke test, with the skill's client:
+Smoke test, with the service running in another terminal:
 
 ```bash
-python3 scripts/atrium_enrich.py small_data_samples/CTX000000001.csv
+python service/test_api.py -f data_samples/DOC_LINE_CATEG/CTX000000001.csv
 ```
 
 ## Models and caches
@@ -45,59 +54,61 @@ LINDAT services, so the service needs outbound HTTPS to them.
 
 ## Endpoints
 
-| Method | Path                | Purpose                                                                                                                                                                               |
-|--------|---------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| GET    | `/`                 | minimal landing page (see `/docs` for OpenAPI UI)                                                                                                                                     |
-| GET    | `/info`             | service id, endpoints, stage plan, pinned models, `limits` (every [limit](#limits), current value) and `limits_meta` (the variable behind each)                                       |
-| GET    | `/health`           | liveness — 200 always, even mid-shutdown. `?deep=true` adds config validity via `run_pipeline.py --dry-run` + UDPipe/NameTag reachability (503 on failure or while draining)          |
-| GET    | `/ready`            | readiness — 503 until warmup finishes, 200 while serving, 503 the instant `SIGTERM` arrives. The Kubernetes `readinessProbe`/`startupProbe` target                                    |
-| POST   | `/enrich`           | **single-file entry point** — upload CSV/XLSX/TXT, or a converted TEITOK `.xml`; optionally the ALTO of a table's pages                                                               |
-| POST   | `/enrich_text`      | same pipeline for inline JSON                                                                                                                                                         |
-| POST   | `/jobs`             | the `/enrich` form as a background job: returns `{"job_id", "status": "queued"}` at once; 429 `busy` when `MAX_QUEUED_JOBS` jobs already wait                                         |
-| GET    | `/jobs/{id}`        | the job's `status` (`queued` until it holds a slot, `running`, `done`, `failed`), `error` and `reason` (`limit_exceeded` when `API_JOB_TIMEOUT` stopped it)                           |
-| GET    | `/jobs/{id}/result` | the `/enrich` JSON envelope of a finished job (409 while it runs)                                                                                                                     |
-| DELETE | `/jobs/{id}`        | forget a job (finished jobs are also forgotten `JOB_TTL_S`, an hour, after they end); job ids are local to the replica                                                                |
-| POST   | `/rescale`          | rescale a TEITOK's bboxes to page images of another size, page by page                                                                                                                |
-| POST   | `/project_record`   | project a finished record's page categories, its TEATER/AMČR categories and controlled keywords, and its statistical keywords onto its TEITOK header (opt-in, atrium-project#70, #73) |
+| Method | Path                | Purpose                                                                                                                                                                      |
+|--------|---------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| GET    | `/`                 | redirects to the demo form at `/frontend` (`/docs` is the OpenAPI UI)                                                                                                        |
+| GET    | `/info`             | service id, endpoints, stage plan, pinned models, `limits` (every [limit](#limits), current value) and `limits_meta` (the variable behind each)                              |
+| GET    | `/health`           | liveness — 200 always, even mid-shutdown. `?deep=true` adds config validity via `run_pipeline.py --dry-run` + UDPipe/NameTag reachability (503 on failure or while draining) |
+| GET    | `/ready`            | readiness — 503 until warmup finishes, 200 while serving, 503 the instant `SIGTERM` arrives. The Kubernetes `readinessProbe`/`startupProbe` target                           |
+| POST   | `/enrich`           | **single-file entry point** — upload CSV/XLSX/TXT, or a converted TEITOK `.xml`; optionally the ALTO of a table's pages                                                      |
+| POST   | `/enrich_text`      | same pipeline for inline JSON                                                                                                                                                |
+| POST   | `/jobs`             | the `/enrich` form as a background job: returns `{"job_id", "status": "queued"}` at once; 429 `busy` when `MAX_QUEUED_JOBS` jobs already wait                                |
+| GET    | `/jobs/{id}`        | the job's `status` (`queued` until it holds a slot, `running`, `done`, `failed`), `error` and `reason` (`limit_exceeded` when `API_JOB_TIMEOUT` stopped it)                  |
+| GET    | `/jobs/{id}/result` | the `/enrich` JSON envelope of a finished job (409 while it runs)                                                                                                            |
+| DELETE | `/jobs/{id}`        | forget a job (finished jobs are also forgotten `JOB_TTL_S`, an hour, after they end); job ids are local to the replica                                                       |
+| POST   | `/rescale`          | rescale a TEITOK's bboxes to page images of another size, page by page                                                                                                       |
+| POST   | `/project_record`   | project a finished record's page categories, its TEATER/AMČR categories and controlled keywords, and its statistical keywords onto its TEITOK header (opt-in)                |
 
 ### `POST /enrich` (multipart form)
 
-| Field               | Default                 | Notes                                                                                                                                                                                                                                                                                                     |
-|---------------------|-------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `file`              | *required*, or a record | `.csv` (needs a `text` column; optional `page_num`, `line_num`), `.xlsx`, `.txt` (a form feed starts a new page), or a TEITOK `.xml` (`*.teitok.xml`, or any `.xml` starting with `<TEI`) — see [Layout inputs](#layout-inputs). Optional when `document_json` is a record whose `lines[]` carry the text |
-| `alto`              | *optional*              | ALTO XML of the pages a `.csv`/`.xlsx` lists the lines of — see [Layout inputs](#layout-inputs)                                                                                                                                                                                                           |
-| `lang`              | `cs`                    | Czech-pinned in v1                                                                                                                                                                                                                                                                                        |
-| `format`            | `json`                  | `json` envelope, or `zip` of the workspace `OUTPUT_DIR`; any other value → 422 (it silently became `json` before atrium-project#32 round 2)                                                                                                                                                               |
-| `document_json`     | *optional*              | baseline ATRIUM Document JSON (or an AMČR seed) to accrete onto — see below; not a JSON object → 422 `invalid_record`. A born-digital record is also a layout — see [Layout inputs](#layout-inputs)                                                                                                       |
-| `teitok_enrichment` | `false`                 | opt-in (atrium-project#70): the returned TEITOK also carries the record's page categories (`pb/@ana`) and the record's controlled keywords in its header — see [`POST /project_record`](#post-project_record-multipart-form). `/jobs` takes it too                                                        |
+| Field                      | Default                 | Notes                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+|----------------------------|-------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `file`                     | *required*, or a record | `.csv` (needs a `text` column; optional `page_index`, `page` (the label), `line`, `categ`: the record's names; `page_num`, `line_num`, `page_label` still read), `.xlsx`, `.txt` (a form feed starts a new page), or a TEITOK `.xml` (`*.teitok.xml`, or any `.xml` starting with `<TEI`) — see [Layout inputs](#layout-inputs). Read as stage 1 reads the same file (`api_util/line_inputs.py`). Optional when `document_json` is a record whose `lines[]` carry the text |
+| `alto`                     | *optional*              | ALTO XML of the pages a `.csv`/`.xlsx` lists the lines of — see [Layout inputs](#layout-inputs)                                                                                                                                                                                                                                                                                                                                                                            |
+| `lang`                     | `cs`                    | `cs` only, as the command line's `--lang`: the UDPipe and NameTag models of `config_api.txt` decide the language; any other value → 422                                                                                                                                                                                                                                                                                                                                    |
+| `format`                   | `json`                  | `json` envelope, or `zip` of the workspace `OUTPUT_DIR`; any other value → 422                                                                                                                                                                                                                                                                                                                                                                                             |
+| `document_json`            | *optional*              | baseline ATRIUM Document JSON (or an AMČR seed) to accrete onto — see below; not a JSON object → 422 `invalid_record`. A born-digital record is also a layout — see [Layout inputs](#layout-inputs)                                                                                                                                                                                                                                                                        |
+| `teitok_enrichment`        | `false`                 | opt-in: the returned TEITOK also carries, in its header, the record's page categories (`pb/@ana`), its controlled keywords and its statistical keywords — see [`POST /project_record`](#post-project_record-multipart-form). `/jobs` takes it too                                                                                                                                                                                                                          |
+| `skip_untrustworthy_lines` | `false`                 | opt-in: a table's rows whose `categ` is `Trash` are left out, as the command line's `SKIP_UNTRUSTWORTHY_LINES`. A record sent as the text is filtered always. `/jobs` and `/enrich_text` take it too                                                                                                                                                                                                                                                                       |
+| `include_record`           | `false`                 | opt-in: `document_json` comes back even when none was sent, a new record with nlp-enrich's blocks, as `run_pipeline.py --document-json-out` alone writes. `/jobs` and `/enrich_text` take it too                                                                                                                                                                                                                                                                           |
 
 ### Layout inputs
 
-The TEITOK the service returns has the layout of what it was given (issue
-[#38](https://github.com/ufal/atrium-nlp-enrich/issues/38)); `layout_source` in the envelope says which:
+The TEITOK the service returns has the layout of what it was given; `layout_source` in the envelope says which:
 
 | Upload                                                          | `layout_source` | The TEITOK                                                                                                                                                   |
 |-----------------------------------------------------------------|-----------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `.csv`/`.xlsx`/`.txt`                                           | `rows`          | one `<pb>` per page and one `<lb>` per line of the input; no boxes, no facsimile, no page images                                                             |
 | `.csv`/`.xlsx` + `alto`                                         | `alto`          | as the CLI with `INPUT_ALTO_DIR`: word, line and block boxes, `<facsimile>`, `<figure>`s                                                                     |
 | a TEITOK `.xml` converted by flexiconv                          | `teitok`        | as the CLI with `FLEXICONV_ANNOTATE=true`: its pages, lines and word boxes, its page images' names                                                           |
-| a born-digital record as `document_json`, alone or with a table | `record`        | a `<surface>` per page sized by `pages[].canvas`, the `lines[].bbox` boxes on `<lb>`, token boxes shared out from them, page images named `<doc_id>-<N>.png` |
+| the document's record as `document_json`, alone or with a table | `record`        | a `<surface>` per page sized by `pages[].canvas`, the `lines[].bbox` boxes on `<lb>`, token boxes shared out from them, page images named `<doc_id>-<N>.png` |
 
 * A **TEITOK upload** is text and layout at once: its rows (`teitok_read`) go through the
   pipeline as the document's table, and the file itself becomes that document's layout — the
   same claim the CLI's stage 1 makes. Convert PDF, DOCX, PAGE XML, hOCR, … to TEITOK with
-  `api_flexiconv.sh` (CLI) first: flexiconv is GPL-3.0 and is **not** in the service image. A file
+  `api_flexiconv.sh` (CLI) first: flexiconv is **not** in the service image. A file
   that is not well-formed, or breaks TEITOK-core rules (duplicate ids, references that point
   nowhere), is refused with 422 and the diagnostics.
 * An **`alto` part** goes with a `.csv`/`.xlsx` (e.g. ocr-postprocess's `DOC_LINE_CATEG` table and
   the ALTO it was made from); with a `.txt` or a TEITOK file it is refused (422). A PAGE XML or
   hOCR file in its place is refused with the hint to convert it with `api_flexiconv.sh`.
-* A **born-digital record** (digital-convert's `/reformat` of a PDF, issue
-  [#42](https://github.com/ufal/atrium-nlp-enrich/issues/42)) sent as `document_json` (also to
+* The document's **record** (schema 2.0, as the record builder writes it) sent as `document_json` (also to
   `/enrich_text`) is a layout when its pages have a `canvas` and its lines a `bbox`; an `alto` or
-  TEITOK upload wins over it.
-  Sent **without `file`**, the record is the text as well: its `lines[]` (less `Garbage`,
-  `Inverted` and `Trash` lines) are the table, so text and boxes come from the same lines. A
+  TEITOK upload wins over it. A line whose box is its block's (`bbox_precision: derived`) bounds the
+  block and gets no coordinates of its own.
+  Sent **without `file`**, the record is the text as well: its `lines[]` (less `Trash` and `Empty`
+  lines) are the table, so text and boxes come from the same lines, and each line gets back its
+  `lemma`, `upos`, `feats` and `teitok_ref`. A
   table sent with the record is aligned to it character by character: it should list the
   record's lines as they are, because lines left out (running footers, say) shift the alignment,
   and on a long document the boxes then stop matching. A record with no text in `lines[]` (a
@@ -106,9 +117,12 @@ The TEITOK the service returns has the layout of what it was given (issue
   (`<surface lrx="612" lry="792">` for a Letter page). For pixels, `POST /rescale` with `scale` =
   the page images' DPI / 72; the CLI scales them itself with `IMAGE_DPI` or `INPUT_PAGES_DIR`. The
   record has line boxes only, so a token's box is its share of the line box by character offset
-  — approximate, and the header says so. A DOCX record has no geometry: `layout_source` is `rows`.
-* The `doc_id` is the file name without `.teitok.xml`, `.alto.xml` or the table extension; for a
-  record sent alone, the record's `doc_id`.
+  — approximate, and the header says so. A record without boxes, a spreadsheet's or a text file's, has no
+  geometry: `layout_source` is `rows`.
+* The `doc_id` is the file name without `.teitok.xml`, `.alto.xml` or the table extension, as the
+  command line derives it from the same file: `zpráva 1.csv` is `zpráva 1`. Only control characters and path
+  separators are replaced. For a record sent
+  alone, the record's `doc_id`.
 
 ### `POST /enrich_text` (JSON)
 
@@ -116,40 +130,44 @@ The TEITOK the service returns has the layout of what it was given (issue
 { "doc_id": "CTX1", "lines": ["Výzkum odhalil základy kostela.", "..."],
   "format": "json",
   "document_json": { "...optional baseline record, inline..." },
-  "teitok_enrichment": false }
+  "teitok_enrichment": false, "skip_untrustworthy_lines": false, "include_record": false }
 ```
+
+A line may also be an object, in the record's names: `text`, and optional `page_index`
+(the page number), `page` (its label), `line` and `categ`. `page_num`, `line_num`, `page_label`, and a numeric
+`page` without `page_index`, are still read as before, and deprecated.
 
 ### The `document_json` accretion part
 
-Rule 1 of the document-JSON contract (the hub's `docs/document_schema.md`, issue
-[atrium-llm-enrich#13](https://github.com/ufal/atrium-llm-enrich/issues/13)): a service **accepts
-and returns an optional `document_json` part**. `/enrich` and `/jobs` take it as an upload part;
-`/enrich_text` takes it as an embedded object.
+The hub's [document contract](https://ufal.github.io/atrium-project/ecosystem/document-contract/)
+([docs/document_schema.md](https://github.com/ufal/atrium-nlp-enrich/blob/test/docs/document_schema.md)) asks a service to **accept and return an optional `document_json` part**.
+`/enrich` and `/jobs` take it as an upload part; `/enrich_text` takes it as an embedded object.
 
 When supplied, the response's `document_json` carries the record back with only
 nlp-enrich's contribution merged in — its `entities[]` rows, whose `teitok_ref` is the
 entity's `<name id>` (`n-1`, …) in the returned TEITOK — while every other tool's block
 (`page_categories`, `lines`, `translations`, `enrichment`, …) passes through **untouched**.
-(`pages[].teitok_surface`, the `<surface id>` `facs-P` of a page, is written for pages that
-have a surface: with an `alto` part, or a TEITOK upload whose pages name an image or a size.)
-This is the same accretion the CLI performs via
-`run_pipeline.py --document-json/--document-json-out`; the service simply threads the flags
-through to it, so there is one implementation, not two.
+`pages[].teitok_surface`, the `<surface id>` `facs-P` of a page (keyed by `page_index`), is written
+for pages that have a surface: with an `alto` part, a TEITOK upload whose pages name an image or a
+size, or the record's own canvases. With the record as the layout, each of its lines also gets
+`lemma`, `upos`, `feats` and `teitok_ref` (the `<s>` of the line's head token), and an entity's
+`page` and `line` are the record's own. The record comes back without run data (schema 2.0): the
+call's `paradata` names what was read and written.
+This is the same accretion the CLI performs via `run_pipeline.py --document-json/--document-json-out`.
+The service threads the flags through to it, so there is one implementation, not two.
 
 * Omit the part and the key is **absent** from the envelope — not `null`. Existing clients
   see no change at all.
-* Supply it and get `null` back, and the pipeline produced no record (no CoNLL-U reached the
-  document hook, or the hook failed and degraded per rule 3). `run_pipeline.py` prints
-  `[document-json] NOT WRITTEN` on stdout in that case; the service's `stages` and the
-  pipeline log say why.
-* A baseline that does not validate against `atrium_document.schema.json` is still accepted
-  (rule 6): the pipeline warns, names the schema error, and accretes onto it anyway rather
+* Supply it and the pipeline produce no record (no CoNLL-U reached the document hook, or the
+  hook failed), and the call fails.
+  `run_pipeline.py` prints `[document-json] NOT WRITTEN` on stdout and exits 1; the pipeline
+  log says why.
+* A baseline that does not validate against `atrium_document.schema.json` is still accepted:
+  the pipeline warns, names the schema error, and accretes onto it anyway rather
   than turning one bad upstream record into a stalled pipeline.
 * A baseline that cannot be opened at all — not UTF-8 JSON, not a JSON object, or a
   `schema_version` with a newer major — is refused before the pipeline runs, with 422
-  `reason: invalid_record` (atrium-project#32 round 2). It used to reach the stats stage,
-  which warned and ran on, so the envelope came back with `document_json: null` and no word
-  of why.
+  `reason: invalid_record`.
 
 ### JSON envelope
 
@@ -160,26 +178,30 @@ through to it, so there is one implementation, not two.
   "teitok_xml": "<?xml ...>",
   "ne_summary": [ {"file": "...", "page": "1", "entities": [...] } ],
   "paradata": { "@id": "urn:uuid:...", "@type": "CreateAction", "...": "..." },
-  "limits_applied": [ {"limit": "ne_summary_top_n", "value": 20, "effect": "trimmed",
-                       "count": 1, "detail": "...", "program": "nlp-enrich"} ],
+  "limits_applied": [ {"limit": "word_chunk_limit", "value": 900, "effect": "split",
+                       "count": 2, "detail": "...", "program": "nlp-enrich"} ],
   "layout_source": "rows",
   "teitok_schema_valid": true, "teitok_schema_errors": [],
   "document_json": { "...only when a baseline was supplied..." }
 }
 ```
 
-`limits_applied` lists every [limit](#limits) that shaped the result without refusing it
-(atrium-project#53) — pages whose entity summary kept its top N. The stages record them in their paradata;
-this is the merged record's list (`[]` when no limit applied).
+`limits_applied` lists the sampling and splitting the result rests on: a text sent to UDPipe
+in chunks (`word_chunk_limit`, `split`). The stages record them in their paradata; this is the
+merged record's `limits` (`[]` when none applied). A limit that would trim, skip or stop content
+fails the call instead.
 
-**`paradata`** is the call's provenance (atrium-project#71): one Process Run Crate `CreateAction`,
-built by `atrium_rocrate.create_action()` from the run's merged pipeline-run record (its
-`paradataRecord`, with the licence union of every stage). Its `@id` is the `run_uuid` the stats
-stage stamped on the blocks it wrote into `document_json`, or, without a record, the merged run's
-own; `object` is what the call was sent (the upload or `lines.json`, a separate `alto` part, the
-record), `result` the blocks written and the TEITOK; `agent` is `ATRIUM_RUN_AGENT` when set. It
-is `null` only for a run that left no paradata. An error response carries no action. Hub
-[`docs/rocrate_export.md`](https://github.com/ufal/atrium-project/blob/main/docs/rocrate_export.md) §5
+**`paradata`** is the call's provenance (paradata schema 3.0): one Process Run Crate
+`CreateAction`, built by `atrium_rocrate.action_from_paradata()` from the run's merged
+pipeline-run record (its `paradataRecord`, with the components of every stage, each with its own
+terms; no licence of the output is computed). Its `@id` is the merged run's `run_uuid`: the
+record carries no run data. `object` names what the call read, by AMČR distribution name and
+SHA-512: the upload (or `lines.json`, a separate `alto` part) as `original`, and the record version
+read (`atrium/document-json`). `result` is the record written, with the blocks and fields the run
+wrote (`recordFields`), and the TEITOK (`atr/teitok-xml`). The CoNLL-U, CSV and summary are not
+stored outputs and are not named. `agent` is `ATRIUM_RUN_AGENT` when set. The field is `null` only
+for a run that left no paradata. An error response carries no action. The hub's
+[RO-Crate guide](https://github.com/ufal/atrium-project/blob/main/docs/rocrate_export.md#5-one-run-the-createaction)
 describes it.
 
 `layout_source` is `rows`, `alto`, `teitok` or `record` ([Layout inputs](#layout-inputs)).
@@ -195,14 +217,14 @@ never gets here — stage 4 stops with exit code 5, answered as 500.
 
 A standalone coordinate transform — **not** part of the NLP pipeline (no
 subprocess, no models, no workspace). Given a TEITOK document and the size of its page
-images, it rescales every facsimile coordinate (the `bbox="x1 y1 x2 y2"` pixel boxes,
-`pb@bbox` and the `<surface>` `lrx`/`lry` extents) from the document's own coordinate space,
-page by page, so annotations line up exactly on top of images of that size. Each box is
+images, it rescales every facsimile coordinate from the document's own coordinate space, page by page. The
+coordinates are the `bbox="x1 y1 x2 y2"` pixel boxes, `pb@bbox` and the `<surface>` `lrx`/`lry` extents. Annotations
+then line up exactly on top of images of that size. Each box is
 scaled by the `<surface>` of the page it is on (the one its `<pb corresp>` names, or the k-th
 surface for the k-th `<pb>`) and clamped to that page; `clamped` counts the coordinates that
-had to move. A `<change type="rescaled">` in `<revisionDesc>` records the transform. This works for both coordinate origins the writer offers
-(`BBOX_ORIGIN=page`, the default, and `printspace`): in both, `<surface>` declares the
-extent the boxes are measured in.
+had to move. A `<change type="rescaled">` in `<revisionDesc>` records the transform. This works for both
+coordinate origins the writer offers (`BBOX_ORIGIN=page`, the default, and `printspace`): in both, `<surface>`
+declares the extent the boxes are measured in.
 
 | Field       | Default    | Notes                                                                                                                             |
 |-------------|------------|-----------------------------------------------------------------------------------------------------------------------------------|
@@ -250,7 +272,7 @@ curl -s -F "file=@mixed_pages.teitok.xml" -F "scale=0.5" \
     { "surface": "facs-1", "source": { "width": 1654, "height": 2339 }, "target": { "width": 827, "height": 1170 } },
     { "surface": "facs-2", "source": { "width": 1654, "height": 2339 }, "target": { "width": 827, "height": 1170 } }
   ],
-  "boxes_rescaled": 37,
+  "boxes_rescaled": 38,
   "clamped": 0,
   "name_tags_fixed": 0,
   "schema_valid": true, "schema_errors": []
@@ -263,7 +285,7 @@ curl -s -F "file=@mixed_pages.teitok.xml" -F "scale=0.5" \
 ### `POST /project_record` (multipart form)
 
 A standalone header transform (no pipeline) for a record that is complete only after this
-service ran: after page-classification and the stage that writes the controlled keywords (atrium-project#70 item 2, ufal/flexiconv#1).
+service ran: after page-classification and keyword-extract have written their blocks.
 Opt-in by being called; AMČR's stored TEITOK keeps linguistics and layout only.
 
 | Field           | Default    | Notes                                                                                   |
@@ -274,10 +296,10 @@ Opt-in by being called; AMČR's stored TEITOK keeps linguistics and layout only.
 
 What is written — `pb/@ana` and a `classDecl` taxonomy for the page categories,
 `profileDesc/textClass/keywords` for the TEATER/AMČR categories and controlled
-keywords and for the `keywords` block's statistical keywords, each pointing at its pages — is
-the table in the main README's
-[Record projection onto TEITOK](../README.md#record-projection-onto-teitok-opt-in). Nothing
-below the header changes but `pb/@ana`; projecting again replaces an earlier projection. 422
+keywords and for the `keywords` block's statistical keywords, each pointing at its pages, and
+each page's lists, which its `<pb>` names — is the table in the TEITOK reference's
+[Record projection onto TEITOK](../docs/reference/teitok.md#record-projection-onto-teitok-opt-in). Nothing
+below the header changes but the attributes of `<pb>`; projecting again replaces an earlier projection. 422
 when the TEITOK is not the record's document (its `<title>` is neither `doc_id` nor the id of
 `source.filename`), is not this writer's `teitok-2` output, or does not validate.
 
@@ -297,76 +319,42 @@ curl -F file=@TEITOK/CTX000000001.teitok.xml -F document_json=@CTX000000001.docu
   "schema_valid": true, "schema_errors": [] }
 ```
 
-## How it works
+## Errors
 
-`PipelineManager` treats `run_pipeline.py` as the **only** execution interface —
-it never calls the stage scripts directly. Each request gets a fresh workspace
-under `TEMP/api_jobs/<job_id>/` with every pipeline directory relocated inside
-it, so resume / paradata-collision / `FAIL_ON_EMPTY` semantics behave as a clean
-first run and concurrent requests can't collide. Every input form is normalized
-to a canonical `text[,page_num,line_num]` CSV so stage 1 always runs on the same
-path and no input type bypasses a mandatory step.
+Every error has one JSON body, the same in every ATRIUM service (`ErrorBody` in [`openapi.json`](openapi.json)): `{"status": <int>, "reason": <code or null>,
+"detail": "<text>"}`. `detail` is always
+a string. A limit refusal adds `limit` (`{key, env, value, observed, unit}`); a request
+validation error adds FastAPI's list of problems as `errors`.
 
-The runner's exit codes map to HTTP: `0`→200; `3` (a dependency of the stages is missing, e.g.
-their `python3` cannot import `lxml` — a deployment defect)→500, its `detail` starting with what is
-missing and how to install it; `5` (the TEITOK failed its
-output contract — a writer defect, "please report it")→500; `1` (empty run)/`2` (missing
-stage)/other→502; the LINDAT clients' own codes (`api_util/lindat_errors.py`, #41) travel through
-their stage scripts unchanged: `6` (UDPipe or NameTag did not answer after the retries)→502
-`upstream_unavailable`, `7` (every attempt timed out)→504 `limit_exceeded` naming
-`lindat_timeout_s`, `8` (LINDAT refused the request, a 4xx)→500 — each detail starts with the
-client's `LINDAT …` line; an input over a limit → 413/422 `limit_exceeded`, a run over
-`API_JOB_TIMEOUT` → 504 `limit_exceeded`, every slot or the queue full → 429 `busy`
-([Limits](#limits), [Errors](#errors)); an unusable upload→422.
-
-UDPipe/NameTag models stay operator-pinned in `config_api.txt` and are surfaced
-read-only via `/info`. The layout comes with the upload ([Layout inputs](#layout-inputs)):
-an uploaded TEITOK file is written to `<workspace>/layout/flexiconv/<doc_id>.teitok.xml`
-(`TEITOK_FLEXICONV_DIR`, `FLEXICONV_ANNOTATE=true`), an `alto` part to
-`<workspace>/layout/alto/<doc_id>.alto.xml` (`INPUT_ALTO_DIR`); both are outside `in/`, which
-stage 1 reads as tables. Page images are never uploaded, so a surface keeps the size its
-layout declares.
-
-## Configuration (environment)
-
-| Variable              | Default   | Meaning                                                                                   |
-|-----------------------|-----------|-------------------------------------------------------------------------------------------|
-| `PORT`                | `8000`    | port the service **binds**, and the one `service/healthcheck.py` probes (issues #55, #58) |
-| `HOST`                | `0.0.0.0` | bind address (issue #58). ⚠️ see the warning below                                        |
-| `GRACEFUL_SHUTDOWN_S` | `20`      | seconds uvicorn waits for in-flight requests (issue #55)                                  |
-| `RELOAD`              | `false`   | filesystem auto-reload — development only                                                 |
-| `LOG_LEVEL`           | `INFO`    | root logger level for the `python -m service.api` start path (issue #61)                  |
-| `ALLOWED_ORIGINS`     | `*`       | CORS origins                                                                              |
-| `UDPIPE_URL`          | LINDAT    | attachable UDPipe 2 endpoint (issue #63); same variable name as atrium-translator         |
-| `NAMETAG_URL`         | LINDAT    | attachable NameTag 3 endpoint (issue #63)                                                 |
-| `API_JOBS_ROOT`       | see below | where per-job workspaces are created; computed from the repo root, not a literal          |
-| `API_KEEP_WORKSPACES` | unset     | keep per-request workspaces for debugging -- survives only as long as the pod (#35)       |
-
-Every limit — `MAX_UPLOAD_MB`, `MAX_WORDS`, `MAX_CONCURRENT_JOBS`, `API_JOB_TIMEOUT` and the
-rest — is listed under [Limits](#limits).
-
-`PORT` and `HOST` are read by `service/api.py`'s `__main__` block, which is what the `api`
-image's `ENTRYPOINT` (`python -m service.api`) runs. Before issue #58 the entrypoint baked
-`--port 8000` into an exec-form array — which runs no shell, so `$PORT` could not expand —
-while `service/healthcheck.py` read it. Setting `PORT` therefore moved the health *probe*
-and not the listener, and the container reported unhealthy forever.
-
-> ⚠️ `HOST=127.0.0.1` yields a container that reports **healthy** and serves nobody:
-> `service/healthcheck.py` always probes loopback by design and never reads `HOST`, so a
-> loopback bind passes every probe while being unreachable from outside the container.
+| Status | `reason`                 | Meaning                                                                                                                                                                             | What to do                                                                           |
+|--------|--------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|--------------------------------------------------------------------------------------|
+| 404    | `null`                   | `/jobs/{id}` or its `/result` names a job this replica does not hold: deleted, forgotten `JOB_TTL_S` after it ended, lost in a restart, or accepted by another replica              | submit it again with `POST /jobs`; route a client's job calls to one replica         |
+| 409    | `null`                   | `/jobs/{id}/result` of a job that is not `done`                                                                                                                                     | poll `GET /jobs/{id}` until `done`                                                   |
+| 413    | `limit_exceeded`         | over `MAX_UPLOAD_MB` or `MAX_WORDS`                                                                                                                                                 | split the input, or raise the setting `limit.env` names                              |
+| 415    | `unsupported_media_type` | the upload is not `.csv`, `.xlsx`, `.txt` or a TEITOK `.xml`; `accepted` lists them                                                                                                 | send one of the types in `accepted`                                                  |
+| 422    | `invalid_record`         | the `document_json` sent cannot be opened (not UTF-8 JSON, not an object, a newer `schema_version` major), or its `entities` or `pages` is not a list of objects                    | send the record the previous stage wrote; update this service if the record is newer |
+| 422    | `limit_exceeded`         | `/rescale` over `MAX_RESCALE_DIM`                                                                                                                                                   | lower `scale`, or raise `MAX_RESCALE_DIM`                                            |
+| 422    | `null`                   | an unusable upload, a bad parameter (a value outside the spec's enums or bounds), or request validation (`errors`)                                                                  | fix the field `errors` or `detail` names                                             |
+| 429    | `busy`                   | every processing slot taken (synchronous endpoints), or the `/jobs` queue full; retry after `Retry-After` seconds                                                                   | retry after `Retry-After`; add replicas if it persists                               |
+| 500    | `null`                   | the TEITOK failed its output contract (exit 5) — a writer defect, please report it; LINDAT refused the request (exit 8, a 4xx)                                                      | report it with `detail`; for a LINDAT 4xx, check the model names in `config_api.txt` |
+| 500    | `null`                   | a dependency the stages need is missing (exit 3, a deployment defect); `detail` says what and how to install it                                                                     | install what `detail` names into the service's Python, or run the image              |
+| 502    | `upstream_unavailable`   | UDPipe or NameTag did not answer after their retries (exit 6); `detail` starts `LINDAT UDPipe …` or `LINDAT NameTag …`                                                              | retry later; check that `UDPIPE_URL` and `NAMETAG_URL` are reachable                 |
+| 502    | `null`                   | a stage failed: an empty run, a missing stage, or a record asked for and not written (`detail` says exit 1 for both; the log's `[document-json] NOT WRITTEN` line tells them apart) | fix the input `detail` or the log names; do not retry it unchanged                   |
+| 503    | `null`                   | the replica is shutting down                                                                                                                                                        | retry on another replica                                                             |
+| 504    | `limit_exceeded`         | the run took longer than `API_JOB_TIMEOUT` and was stopped; or every LINDAT attempt timed out (exit 7, `limit.key` `lindat_timeout_s`)                                              | send a smaller input, or raise the setting `limit.env` names                         |
 
 ## Limits
 
-Every limit is an environment setting (atrium-project#53, factor III), declared in
+Every limit is an environment setting, declared in
 `tool_limits.py` and reported with its current value by `GET /info` (`limits`; `limits_meta`
 says which variable sets it and whether the value came from the environment, `config_api.txt`
 or the default). A malformed value stops the service at startup, naming the variable. An input
-over a limit is refused with the [harmonised error](#errors); a limit that shapes a result
-without refusing it is named in `limits_applied`. The three stage limits are also keys of
+over a limit is refused with the [harmonised error](#errors); a limit that splits the input
+is named in `limits_applied`. The three stage limits are also keys of
 `config_api.txt` (named in the table): for an API job the variable wins over the template,
 which wins over the default, and the service writes the effective value into the job's
-config. On the `test` branch, `tests/test_limits_contract.py` checks this table against
-`tool_limits.py` and `.env.example`.
+config. `tests/test_limits_contract.py` checks this table against `tool_limits.py` and
+`.env.example`.
 
 | Key (`/info`)         | Variable              | Default | Unit     | Over the limit                                                                                                                                      |
 |-----------------------|-----------------------|---------|----------|-----------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -377,66 +365,119 @@ config. On the `test` branch, `tests/test_limits_contract.py` checks this table 
 | `api_job_timeout`     | `API_JOB_TIMEOUT`     | 600     | s        | the run and every process it started are stopped, the workspace removed: 504 `limit_exceeded`; a `/jobs` job ends `failed`, reason `limit_exceeded` |
 | `job_ttl_s`           | `JOB_TTL_S`           | 3600    | s        | a finished job is forgotten: `/jobs/{id}` answers 404                                                                                               |
 | `max_rescale_dim`     | `MAX_RESCALE_DIM`     | 100000  | px       | 422 `limit_exceeded` — `width`/`height` over it, or a page that `scale` takes past it                                                               |
-| `word_chunk_limit`    | `WORD_CHUNK_LIMIT`    | 900     | words    | UDPipe gets the text in pieces cut at a line end, annotated in full (`config_api.txt` `WORD_CHUNK_LIMIT`)                                           |
+| `word_chunk_limit`    | `WORD_CHUNK_LIMIT`    | 900     | words    | UDPipe gets the text in pieces cut at a line end, annotated in full — `split` note (`config_api.txt` `WORD_CHUNK_LIMIT`)                            |
 | `lindat_timeout_s`    | `LINDAT_TIMEOUT_S`    | 60      | s        | the UDPipe or NameTag call is retried; when every attempt timed out the stage fails → 504 `limit_exceeded` (`config_api.txt` `TIMEOUT`)             |
 | `lindat_max_retries`  | `LINDAT_MAX_RETRIES`  | 5       | retries  | the stage fails → 502 `upstream_unavailable` (`config_api.txt` `MAX_RETRIES`)                                                                       |
-| `ne_summary_top_n`    | `NE_SUMMARY_TOP_N`    | 20      | entities | a page keeps its N most frequent entities in `ne_summary` — `trimmed` note (the TEITOK and `document_json` carry every entity)                      |
+| `ne_summary_top_n`    | `NE_SUMMARY_TOP_N`    | 20      | entities | a page keeps its N most frequent entities in `ne_summary`, a summary only (the TEITOK and `document_json` carry every entity); no note              |
 
 Not settings: Starlette's multipart parser keeps its own defaults.
 
-## Errors
-
-Every error has one JSON body (hub `docs/agent_skill_strategy.md` §4.4, atrium-project#32
-item 2): `{"status": <int>, "reason": <code or null>, "detail": "<text>"}`. `detail` is always
-a string. A limit refusal adds `limit` (`{key, env, value, observed, unit}`); a request
-validation error adds FastAPI's list of problems as `errors`.
-
-| Status | `reason`                 | When                                                                                                                                   | What to do                                                                           |
-|--------|--------------------------|----------------------------------------------------------------------------------------------------------------------------------------|--------------------------------------------------------------------------------------|
-| 409    | `null`                   | `/jobs/{id}/result` of a job that is not `done`                                                                                        | poll `GET /jobs/{id}` until `done`                                                   |
-| 413    | `limit_exceeded`         | over `MAX_UPLOAD_MB` or `MAX_WORDS`                                                                                                    | split the input, or raise the setting `limit.env` names                              |
-| 415    | `unsupported_media_type` | the upload is not `.csv`, `.xlsx`, `.txt` or a TEITOK `.xml`; `accepted` lists them (a 422 before atrium-project#32 round 2)           | send one of the types in `accepted`                                                  |
-| 422    | `invalid_record`         | the `document_json` sent cannot be opened (not UTF-8 JSON, not an object, a newer `schema_version` major)                              | send the record the previous stage wrote; update this service if the record is newer |
-| 422    | `limit_exceeded`         | `/rescale` over `MAX_RESCALE_DIM`                                                                                                      | lower `scale`, or raise `MAX_RESCALE_DIM`                                            |
-| 422    | `null`                   | an unusable upload, a bad parameter (a value outside the spec's enums or bounds), or request validation (`errors`)                     | fix the field `errors` or `detail` names                                             |
-| 429    | `busy`                   | every processing slot taken (synchronous endpoints), or the `/jobs` queue full; retry after `Retry-After` seconds                      | retry after `Retry-After`; add replicas if it persists                               |
-| 500    | `null`                   | the TEITOK failed its output contract (exit 5) — a writer defect, please report it; LINDAT refused the request (exit 8, a 4xx)         | report it with `detail`; for a LINDAT 4xx, check the model names in `config_api.txt` |
-| 500    | `null`                   | a dependency the stages need is missing (exit 3, a deployment defect); `detail` says what and how to install it                        | install what `detail` names into the service's Python, or run the image              |
-| 502    | `upstream_unavailable`   | UDPipe or NameTag did not answer after their retries (exit 6); `detail` starts `LINDAT UDPipe …` or `LINDAT NameTag …`                 | retry later; check that `UDPIPE_URL` and `NAMETAG_URL` are reachable                 |
-| 502    | `null`                   | a stage failed: an empty run, a missing stage                                                                                          | fix the input `detail` names; do not retry it unchanged                              |
-| 503    | `null`                   | the replica is shutting down                                                                                                           | retry on another replica                                                             |
-| 504    | `limit_exceeded`         | the run took longer than `API_JOB_TIMEOUT` and was stopped; or every LINDAT attempt timed out (exit 7, `limit.key` `lindat_timeout_s`) | send a smaller input, or raise the setting `limit.env` names                         |
-
 ## Partial results
 
-A 200 can carry less than was asked for. Read these before using the result:
+A call that cannot deliver what was asked for fails: nothing partial is returned. Read these before using the
+result:
 
-- `limits_applied` lists each [limit](#limits) that shaped the result without refusing it, for
-  example pages whose entity summary kept its top N.
-- `document_json` is `null` although a `document_json` was sent: the record could not be updated.
-  The other outputs are complete; the record you sent is unchanged, and the service log names the
-  cause on its `[document-json] NOT WRITTEN` line.
+- `limits_applied` lists the splitting the result rests on.
+- A record asked for (`document_json`, `include_record`) and not written fails the call; the
+  service log names the cause on its `[document-json] NOT WRITTEN` line.
+- `ne_summary` keeps each page's `NE_SUMMARY_TOP_N` most frequent entities; it is a summary, not a
+  stored output.
 - `layout_source` `rows` means the TEITOK has pages and lines but no boxes: no layout input had
   geometry ([Layout inputs](#layout-inputs)).
 
 ## Known limits
 
-- The LINDAT models are CC BY-NC-SA 4.0, so every output is at least CC BY-NC-SA 4.0 (the
-  paradata's licence says so).
+- UDPipe and NameTag run at LINDAT under the [LINDAT Terms of Use](https://lindat.mff.cuni.cz/en/terms-of-use);
+  their models are CC BY-NC-SA 4.0. The paradata lists them with these licences, which are not the licence
+  of the output: the rights in an output depend on the source document and are stated by whoever holds them
+  ([Licences and paradata](https://ufal.github.io/atrium-project/ecosystem/licences/)).
 - Every request needs LINDAT: there is no local fallback for UDPipe or NameTag.
-- A born-digital record has line boxes only. Word boxes are shared out from them by character
-  offset, are approximate, and the TEITOK header says so.
+- A record has line boxes at best (block boxes for ATR text without line breaks). Word boxes are
+  shared out from the line boxes by character offset, are approximate, and the TEITOK header says
+  so ([TEITOK's limits](../docs/reference/teitok.md#teitoks-limits)).
+- Until the terms of LINDAT's services are settled
+  ([atrium-project#78](https://github.com/ufal/atrium-project/issues/78)), AMČR does not publish outputs made
+  through them: the linguistic layer, the entities, the TEITOK file and the English metadata.
 - A record's boxes are in PDF points; `/rescale` with `scale` = DPI/72 turns them into the pixels
   of a page image rendered at that DPI.
 - Named entities come from NameTag's general model (OntoNotes types), not an archaeological one.
+- `/jobs` are not persistent. A job lives in the memory of the replica that accepted it: a restart, a redeploy
+  or a call that reaches another replica answers 404, and the client submits the job again. Accepted for the
+  [AMČR pilot](https://ufal.github.io/atrium-project/pilot/); `/enrich` is the synchronous alternative.
 
-## Shutdown behavior (issue #55)
+## Configuration (environment)
+
+| Variable              | Default   | Meaning                                                                          |
+|-----------------------|-----------|----------------------------------------------------------------------------------|
+| `PORT`                | `8000`    | port the service **binds**, and the one `service/healthcheck.py` probes          |
+| `HOST`                | `0.0.0.0` | bind address; see the note below                                                 |
+| `GRACEFUL_SHUTDOWN_S` | `20`      | seconds uvicorn waits for in-flight requests                                     |
+| `RELOAD`              | `false`   | filesystem auto-reload — development only                                        |
+| `LOG_LEVEL`           | `INFO`    | root logger level for the `python -m service.api` start path                     |
+| `ALLOWED_ORIGINS`     | `*`       | CORS origins                                                                     |
+| `UDPIPE_URL`          | LINDAT    | UDPipe 2 endpoint, attachable; the same variable name as atrium-translator       |
+| `NAMETAG_URL`         | LINDAT    | NameTag 3 endpoint, attachable                                                   |
+| `API_JOBS_ROOT`       | see below | where per-job workspaces are created; computed from the repo root, not a literal |
+| `API_KEEP_WORKSPACES` | unset     | keep per-request workspaces for debugging -- survives only as long as the pod    |
+
+Every limit — `MAX_UPLOAD_MB`, `MAX_WORDS`, `MAX_CONCURRENT_JOBS`, `API_JOB_TIMEOUT` and the
+rest — is listed under [Limits](#limits).
+
+`PORT` and `HOST` are read by `service/api.py`'s `__main__` block, which is what the `api`
+image's `ENTRYPOINT` (`python -m service.api`) runs. The start command lives there, not in an
+exec-form `ENTRYPOINT` array, because an exec-form array runs no shell and `$PORT` could not
+expand in it. `service/healthcheck.py` reads the same `PORT`, so the listener and the health
+probe move together.
+
+> **Note:** `HOST=127.0.0.1` yields a container that reports **healthy** and serves nobody:
+> `service/healthcheck.py` always probes loopback by design and never reads `HOST`, so a
+> loopback bind passes every probe while being unreachable from outside the container.
+
+## How it works
+
+`PipelineManager` treats `run_pipeline.py` as the **only** execution interface —
+it never calls the stage scripts directly. Each request gets a fresh workspace
+under `TEMP/api_jobs/<job_id>/` with every pipeline directory relocated inside
+it, so resume / paradata-collision / `FAIL_ON_EMPTY` semantics behave as a clean
+first run and concurrent requests can't collide. A `.csv`, `.xlsx` or `.txt` upload goes to
+stage 1 as sent (`in/<doc_id>.<ext>`), as the command line hands it the user's file, so the
+TEITOK names the file that was sent. A TEITOK upload, a record sent as the
+text and `/enrich_text`'s lines are written as the canonical table (`text`, `page_num`,
+`line_num`, `page_label`, `categ`). Every input goes through stage 1; none bypasses it.
+
+The runner's exit code decides the HTTP answer:
+
+| Exit code | Meaning                                                                                               | Answer                                                   |
+|-----------|-------------------------------------------------------------------------------------------------------|----------------------------------------------------------|
+| `0`       | the run completed                                                                                     | 200                                                      |
+| `1`       | an empty run, or a record asked for and not written                                                   | 502                                                      |
+| `2`       | a stage script is missing                                                                             | 502                                                      |
+| `3`       | a dependency of the stages is missing, e.g. their `python3` cannot import `lxml`: a deployment defect | 500; `detail` says what is missing and how to install it |
+| `5`       | the TEITOK failed its output contract: a writer defect, "please report it"                            | 500                                                      |
+| `6`       | UDPipe or NameTag did not answer after the retries                                                    | 502 `upstream_unavailable`                               |
+| `7`       | every attempt at a LINDAT call timed out                                                              | 504 `limit_exceeded`, naming `lindat_timeout_s`          |
+| `8`       | LINDAT refused the request (a 4xx)                                                                    | 500                                                      |
+| other     | a stage failed in another way                                                                         | 502                                                      |
+
+Codes 6 to 8 come from the LINDAT clients (`api_util/lindat_errors.py`) and travel through their stage
+scripts unchanged; each `detail` starts with the client's `LINDAT …` line. An input over a limit gives 413
+or 422 `limit_exceeded`, a run over `API_JOB_TIMEOUT` gives 504 `limit_exceeded`, and every slot or the
+queue taken gives 429 `busy` ([Limits](#limits), [Errors](#errors)). An unusable upload gives 422.
+
+UDPipe/NameTag models stay operator-pinned in `config_api.txt` and are surfaced
+read-only via `/info`. The layout comes with the upload ([Layout inputs](#layout-inputs)):
+an uploaded TEITOK file is written to `<workspace>/layout/flexiconv/<doc_id>.teitok.xml`
+(`TEITOK_FLEXICONV_DIR`, `FLEXICONV_ANNOTATE=true`), an `alto` part to
+`<workspace>/layout/alto/<doc_id>.alto.xml` (`INPUT_ALTO_DIR`); both are outside `in/`, which
+stage 1 reads as tables. Page images are never uploaded, so a surface keeps the size its
+layout declares.
+
+## Shutdown behaviour
 
 The `api` image declares `HEALTHCHECK` (shallow `GET /health`, via the vendored
 `service/healthcheck.py`) and `STOPSIGNAL SIGTERM`, and sets `ENV GRACEFUL_SHUTDOWN_S=20`,
 which `service/api.py`'s `__main__` block passes to uvicorn as
-`timeout_graceful_shutdown`. (It was the `--timeout-graceful-shutdown 20` CLI flag until
-issue #58 moved the whole start command into that block so `$PORT` could be honoured.)
+`timeout_graceful_shutdown`.
 
 On `SIGTERM` the service:
 
@@ -450,32 +491,37 @@ On `SIGTERM` the service:
    still running. Jobs are registered with `ServiceState.track()`
    (`service/atrium_service.py`) specifically so shutdown waits for them.
 
-⚠️ A job that needs longer than that drain budget is still cut short, and the job
+A job that needs longer than that drain budget is still cut short, and the job
 **record** is in-memory (`service/jobs.py`) — so a client polling `/jobs/{id}` across a
-restart gets 404 rather than a result. Durable job storage is out of scope here (hub
-issue #53, factors IV/VI). See `docs/k8s_deployment.md` in the hub for the full
+restart gets 404 rather than a result. Durable job storage is out of scope. See [docs/k8s_deployment.md](https://github.com/ufal/atrium-nlp-enrich/blob/test/docs/k8s_deployment.md) in the hub
+for the full
 grace-period budget and the Kubernetes probe contract.
 
 The container exits **143** (128 + SIGTERM) after a clean shutdown, not 0 — uvicorn
 re-raises the captured signal on purpose so a supervisor sees the real cause. That is a
 normal stop, not a crash.
 
+## Frontend(s)
+
+The root (`/`) redirects to `/frontend`, a form that sends a table, a `.txt` or a flexiconv TEITOK file, with an
+optional ALTO file, to `POST /enrich`. It shows the JSON envelope, or downloads the workspace as a ZIP.
+`/frontend-lindat` is the same form in LINDAT's page frame: it loads LINDAT's header and footer script from
+`lindat.mff.cuni.cz`. Both pages load the Milligram style sheet from `cdnjs.cloudflare.com`, so the viewer's
+browser needs to reach those hosts.
+
 ## OpenAPI (the typed contract)
 
 The service's OpenAPI document is committed as [`service/openapi.json`](openapi.json) and
-attached to every release as `openapi.json` with its `openapi.json.sha256` (atrium-project#32
-round 2). It is what a client is generated from: every request and response field is typed
-(the envelope as `EnrichResponse`, the jobs API, `/rescale`), every error response is the
-body above, the registered `reason` codes are listed in `x-atrium-reason-codes`, and a
-returned record is typed by the vendored record schema (`AtriumDocument`). `paradata` is
-typed as the `CreateAction` of atrium-project#67 R2; until R2 lands it holds the merged
-pipeline-run record, which carries the action's paradata properties without its own members.
-`GET /info` reports `openapi_sha256`, the digest of the spec the running image serves — equal
-to the release's `openapi.json.sha256` for an image built from that tag.
+attached to every release as `openapi.json` with its `openapi.json.sha256`. It is what a client is generated from.
+Every request and response field is typed (the envelope as `EnrichResponse`, the jobs API, `/rescale`), and every
+error response is the body above. The registered `reason` codes are listed in `x-atrium-reason-codes`. A returned
+record is typed by the vendored record schema (`AtriumDocument`), and `paradata` by its `CreateAction`.
+`GET /info` reports `openapi_sha256`, the digest of the spec the running image serves. It equals the release's
+`openapi.json.sha256` for an image built from that tag.
 
 - **After an API change**, regenerate and commit it:
   `python atrium_openapi.py export --app service.api:app --out service/openapi.json`.
-  On the `test` branch, `tests/test_openapi_contract.py` fails while it is stale, and when any setting
+  `tests/test_openapi_contract.py` fails while it is stale, and when any setting
   (every limit) changes it.
 - **Compatibility.** Each release compares its spec with the previous release's
   (`release.yml`, `atrium_openapi.py compare` with oasdiff): a breaking change fails the
@@ -486,5 +532,21 @@ to the release's `openapi.json.sha256` for an image built from that tag.
 
 ## Tests
 
-The tests and their fixtures are on the [`test` branch](https://github.com/ufal/atrium-nlp-enrich/tree/test);
-this branch carries only what the running service and the skill need.
+`tests/test_api_contract.py` drives every endpoint with the pipeline stood in and holds each
+response — 200s and refusals — to the published schema; `tests/test_openapi_contract.py`
+(vendored from the hub) checks the committed spec itself.
+`tests/test_api_service.py` is fully hermetic (no LINDAT, no models): it
+monkeypatches the pipeline subprocess to drop fixture outputs into the
+workspace, then exercises the full HTTP contract via FastAPI `TestClient`,
+plus input normalization, the `doc_id` of an upload, and exit-code→HTTP mapping.
+`tests/test_rescale.py` covers the `/rescale` transform and endpoint (including
+the non-well-formed `<name>…</n>` TEITOK quirk and documents whose pages differ in size).
+`tests/test_teitok_project.py` covers the record projection, `/project_record` and the
+`teitok_enrichment` switch.
+`tests/test_service_layout_inputs.py` runs the real stage-1 and stage-4 scripts in the
+service's workspace (UDPipe/NameTag stood in for) with a TEITOK upload, a table with and
+without its ALTO, and the refused combinations.
+
+```bash
+pytest -m "not slow" tests/test_api_service.py tests/test_rescale.py tests/test_service_layout_inputs.py tests/test_teitok_project.py
+```

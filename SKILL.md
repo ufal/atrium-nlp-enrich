@@ -80,9 +80,10 @@ python3 scripts/atrium_enrich.py --info
 
 ### 3. ATRIUM Document JSON accretion (optional)
 
-Accrete this tool's `entities[]` and `pages[].teitok_surface` onto an existing baseline
-record (accretion contract, `docs/document_schema.md` in the hub repo; single-file only,
-not combined with `--jobs`/`--zip`):
+Add this tool's `entities[]`, `pages[].teitok_surface` and the lines' `lemma`, `upos`, `feats` and `teitok_ref`
+to the record the record builder (ocr-postprocess) wrote (record schema 2.0, the hub's
+[document schema](https://github.com/ufal/atrium-project/blob/test/docs/document_schema.md); single-file only, not
+combined with `--jobs`/`--zip`). The record is also the layout: its pages and line boxes give the TEITOK its pages.
 
 ```bash
 python3 scripts/atrium_enrich.py lines.csv --document-json in.document.json \
@@ -93,8 +94,8 @@ printf 'Výzkum odhalil základy kostela.\n' | python3 scripts/atrium_enrich.py 
     --doc-id CTX1 --document-json in.document.json --document-json-out-file out.document.json
 ```
 
-Every other tool's block (`page_categories`, `lines`, `translations`, `enrichment`, ...)
-passes through unchanged.
+Every other tool's block and field (`page_categories`, the lines' `text` and `categ`, `enrichment`, ...) passes
+through unchanged.
 
 ### 4. Interpret output
 
@@ -113,6 +114,9 @@ passes through unchanged.
 1. **Keywords are another skill's job.** For keywords, send the record this
    skill returns (`--document-json-out-file`) to atrium-keyword-extract; its
    `legacy` method uses the lemmas written here.
+1a. **LINDAT's terms.** The annotation runs on LINDAT's UDPipe and NameTag (or copies of them). Outputs made through
+   LINDAT's services are not published until their terms are settled (atrium-project#78); say so when the user
+   intends to publish them.
 2. Prefer `--format json` when the result feeds further processing; the
    TEITOK XML is in the envelope's `teitok_xml` field, and `--zip` materializes
    the whole workspace as files.
