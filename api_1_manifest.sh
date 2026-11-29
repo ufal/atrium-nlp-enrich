@@ -11,6 +11,14 @@ if [[ "${FLEXICONV_ANNOTATE:-false}" == "true" ]]; then
     FLEXICONV_INPUT_DIR="${TEITOK_FLEXICONV_DIR:-${TEITOK_OUTPUT_DIR}/flexiconv}"
 fi
 
+# SKIP_UNTRUSTWORTHY_LINES=true (opt-in, atrium-project#72): a table's rows whose `categ` is
+# untrustworthy (Trash, Garbage, Inverted; atrium_vocab) are left out, as the service's
+# skip_untrustworthy_lines leaves them out. Off by default: every row with text is read.
+SKIP_FLAG=""
+if [[ "${SKIP_UNTRUSTWORTHY_LINES:-false}" == "true" ]]; then
+    SKIP_FLAG="--skip-untrustworthy-lines"
+fi
+
 # P1 FIX: Validate input directory exists before starting (a flexiconv-only run needs
 # only the converted documents)
 if [[ ! -d "${INPUT_TABLES_DIR}" ]] && [[ ! -d "${FLEXICONV_INPUT_DIR:-/nonexistent}" ]]; then
@@ -25,9 +33,30 @@ PARA_STATE=$(python3 atrium_paradata.py start \
     --output-types tsv \
     --config \
         "script=api_1_manifest" \
-        "input_dir=${INPUT_TABLES_DIR}" \
-        "flexiconv_input_dir=${FLEXICONV_INPUT_DIR}" \
-        "output_manifest=${OUTPUT_DIR}/manifest.tsv")
+        "skip_untrustworthy_lines=${SKIP_UNTRUSTWORTHY_LINES:-false}")
+
+# The files this stage reads and writes, named in its paradata by file name and SHA-512, never by
+# path (atrium-project#84 decision 1): one `input` and one `output` call before the run finishes.
+READ_FILES=()
+WRITTEN_FILES=()
+name_files() {
+    local verb f
+    local -a found
+    for verb in input output; do
+        found=()
+        if [ "$verb" = input ]; then
+            set -- ${READ_FILES[@]+"${READ_FILES[@]}"}
+        else
+            set -- ${WRITTEN_FILES[@]+"${WRITTEN_FILES[@]}"}
+        fi
+        for f in "$@"; do
+            if [ -e "$f" ]; then found+=("$f"); fi
+        done
+        if [ "${#found[@]}" -gt 0 ]; then
+            python3 atrium_paradata.py "$verb" --state "$PARA_STATE" --file "${found[@]}"
+        fi
+    done
+}
 # ── end paradata start ────────────────────────────────────────────────────────
 
 mkdir -p "${OUTPUT_DIR}"
@@ -47,19 +76,43 @@ drop_manifest_row() {
     mv "${OUTPUT_DIR}/manifest.tmp" "${OUTPUT_DIR}/manifest.tsv"
 }
 
-for csv_file in "${INPUT_TABLES_DIR}"/*.csv "${INPUT_TABLES_DIR}"/*.xlsx; do
+# The inputs stage 1 reads from INPUT_TABLES_DIR: tables and plain text (a form feed starts a
+# page), read by api_util/line_inputs.py as the service reads its uploads (atrium-project#72).
+# Any other file there is named and skipped, not passed over in silence; a TEITOK file is read
+# from TEITOK_FLEXICONV_DIR with FLEXICONV_ANNOTATE=true, which also gives stage 4 its layout.
+if [[ -d "${INPUT_TABLES_DIR}" ]]; then
+    for other in "${INPUT_TABLES_DIR}"/*; do
+        [ -f "$other" ] || continue
+        lowered=$(printf '%s' "$other" | tr '[:upper:]' '[:lower:]')  # no ${,,}: bash 3.2
+        case "$lowered" in
+            *.csv|*.xlsx|*.txt) continue ;;
+            *.teitok.xml)
+                # read below when the two directories are one
+                [[ -n "$FLEXICONV_INPUT_DIR" && "${INPUT_TABLES_DIR}" -ef "$FLEXICONV_INPUT_DIR" ]] && continue
+                reason="a TEITOK file: put it in TEITOK_FLEXICONV_DIR and set FLEXICONV_ANNOTATE=true" ;;
+            *) reason="not an input stage 1 reads (.csv, .xlsx, .txt)" ;;
+        esac
+        echo "[manifest] skipped ${other}: ${reason}" >&2
+        python3 atrium_paradata.py skip --state "$PARA_STATE" --file "$other" --reason "$reason"
+    done
+fi
+
+for csv_file in "${INPUT_TABLES_DIR}"/*.csv "${INPUT_TABLES_DIR}"/*.xlsx "${INPUT_TABLES_DIR}"/*.txt; do
     [ -f "$csv_file" ] || continue
     TOTAL=$((TOTAL + 1))
 
-    # build_manifest_row.py reads one CSV/XLSX, writes a temp .txt, and prints
+    # build_manifest_row.py reads one table or text file, writes a temp .txt, and prints
     # a single TSV row:  doc_id <TAB> page_count <TAB> /path/to/text_file
-    if NEW_ROW=$(python3 api_util/build_manifest_row.py "$csv_file" --text-dir "${TEMP_TXT_DIR:-./TEMP/TXT_EXTRACT}"); then
+    if NEW_ROW=$(python3 api_util/build_manifest_row.py "$csv_file" --text-dir "${TEMP_TXT_DIR:-./TEMP/TXT_EXTRACT}" ${SKIP_FLAG:+"$SKIP_FLAG"}); then
 
         DOC_ID=$(echo "$NEW_ROW" | cut -f1)
         TABLE_DOC_IDS+="${DOC_ID}"$'\n'
 
         drop_manifest_row "$DOC_ID"
         echo "$NEW_ROW" >> "${OUTPUT_DIR}/manifest.tsv"
+        TXT_FILE=$(printf '%s' "$NEW_ROW" | cut -f3)
+        READ_FILES+=("$csv_file")
+        WRITTEN_FILES+=("$TXT_FILE" "${TXT_FILE%.txt}.rows.tsv")
         python3 atrium_paradata.py success --state "$PARA_STATE" --type tsv
     else
         # P1 FIX: Log the failure and exit immediately to halt the pipeline
@@ -104,6 +157,9 @@ if [[ -n "$FLEXICONV_INPUT_DIR" ]]; then
         if NEW_ROW=$(python3 api_util/build_manifest_row.py "$teitok_file" --text-dir "${TEMP_TXT_DIR:-./TEMP/TXT_EXTRACT}"); then
             drop_manifest_row "$DOC_ID"
             echo "$NEW_ROW" >> "${OUTPUT_DIR}/manifest.tsv"
+            TXT_FILE=$(printf '%s' "$NEW_ROW" | cut -f3)
+            READ_FILES+=("$teitok_file")
+            WRITTEN_FILES+=("$TXT_FILE" "${TXT_FILE%.txt}.rows.tsv")
             python3 atrium_paradata.py success --state "$PARA_STATE" --type tsv
         else
             # an empty conversion (no text) costs only that document
@@ -116,5 +172,7 @@ if [[ -n "$FLEXICONV_INPUT_DIR" ]]; then
     done
 fi
 
+WRITTEN_FILES+=("${OUTPUT_DIR}/manifest.tsv")
+name_files
 python3 atrium_paradata.py finish --state "$PARA_STATE" --input-total "$TOTAL"
 echo "[manifest] done: $TOTAL total, 0 errors"

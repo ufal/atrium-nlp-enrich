@@ -353,6 +353,9 @@ def _build_plan(args: argparse.Namespace, values: Dict[str, str]) -> Dict[str, A
     teitok_enrichment = bool(getattr(args, "teitok_enrichment", False)) or _config_bool(
         values, "TEITOK_ENRICHMENT", False
     )
+    skip_untrustworthy_lines = bool(
+        getattr(args, "skip_untrustworthy_lines", False)
+    ) or _config_bool(values, "SKIP_UNTRUSTWORTHY_LINES", False)
     if teitok_enrichment:
         plan_stages.append(
             {
@@ -374,6 +377,7 @@ def _build_plan(args: argparse.Namespace, values: Dict[str, str]) -> Dict[str, A
         "input_tables_dir": values.get("INPUT_TABLES_DIR", ""),
         "fail_on_empty": fail_on_empty,
         "teitok_enrichment": teitok_enrichment,
+        "skip_untrustworthy_lines": skip_untrustworthy_lines,
         "teitok_output_dir": values.get("TEITOK_OUTPUT_DIR")
         or (f"{output_dir}/TEITOK" if output_dir else "TEITOK"),
         "teitok_flexiconv_dir": values.get("TEITOK_FLEXICONV_DIR", ""),
@@ -384,12 +388,14 @@ def _build_plan(args: argparse.Namespace, values: Dict[str, str]) -> Dict[str, A
     }
 
 
-def _pipeline_doc_id(input_tables_dir: str) -> Optional[str]:
-    """The doc_id nlp-enrich's own stages will derive for this run, from the single CSV in
-    INPUT_TABLES_DIR (mirrors summarize_nt_udp.py's doc_name, which in turn traces back to
-    this same file via the manifest). None when the directory holds zero or multiple files
-    -- batch runs have no single answer, so callers should fall back to their prior,
-    doc_id-agnostic behavior rather than guess.
+def _pipeline_doc_id(input_tables_dir: str, flexiconv_dir: str = "") -> Optional[str]:
+    """The doc_id nlp-enrich's own stages will derive for this run, from the single input in
+    INPUT_TABLES_DIR -- a CSV, XLSX or text file, what stage 1 reads there -- or, with none
+    there, the single converted TEITOK file in ``flexiconv_dir`` (FLEXICONV_ANNOTATE)
+    (mirrors summarize_nt_udp.py's doc_name, which in turn traces back to this same file via
+    the manifest). None when there are zero or several -- batch runs have no single answer, so
+    callers should fall back to their prior, doc_id-agnostic behavior rather than guess. It
+    used to look at CSV files only (atrium-project#72).
 
     Both ends of that chain now go through `atrium_document.canonical_doc_id()` (issue
     atrium-project#10, D3). This used to be `matches[0].stem`, and "mirrors" was the whole
@@ -398,12 +404,61 @@ def _pipeline_doc_id(input_tables_dir: str) -> Optional[str]:
     and every upstream block is silently dropped (rule 3) -- the same failure mode
     _prepare_document_json_bridge already documents for a wrong upstream doc_id.
     """
-    if not input_tables_dir:
-        return None
-    matches = sorted(Path(input_tables_dir).glob("*.csv"))
+    matches: List[Path] = []
+    if input_tables_dir and Path(input_tables_dir).is_dir():
+        matches = sorted(
+            p
+            for p in Path(input_tables_dir).iterdir()
+            if p.is_file() and p.suffix.lower() in _STAGE1_SUFFIXES
+        )
+    if not matches and flexiconv_dir and Path(flexiconv_dir).is_dir():
+        matches = sorted(Path(flexiconv_dir).glob("*.teitok.xml"))
     if len(matches) != 1:
         return None
     return canonical_doc_id(matches[0])
+
+
+#: What stage 1 reads from INPUT_TABLES_DIR (api_1_manifest.sh; api_util/line_inputs.py).
+_STAGE1_SUFFIXES = (".csv", ".xlsx", ".txt")
+
+
+def _write_record_text(document_json: str, input_tables_dir: str) -> Optional[Path]:
+    """``--text-from-record``: the record's lines as ``<doc_id>.csv`` in INPUT_TABLES_DIR, the
+    table the service makes of a record sent without one (``record_layout.record_rows``:
+    ``lines[]`` with text, in record order, untrustworthy categories left out; atrium-project#72).
+    None, with the reason on stderr, when it cannot be written."""
+    from api_util import line_inputs
+    from api_util.record_layout import record_rows
+
+    try:
+        record = json.loads(Path(document_json).read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as exc:
+        print(f"[ERROR] --text-from-record: cannot read {document_json}: {exc}", file=sys.stderr)
+        return None
+    rows = record_rows(record)
+    if not rows:
+        print(
+            f"[ERROR] --text-from-record: {document_json} has no text in lines[] to enrich "
+            "(e.g. a scanned PDF whose pages need OCR).",
+            file=sys.stderr,
+        )
+        return None
+    if not input_tables_dir:
+        print("[ERROR] --text-from-record: INPUT_TABLES_DIR is not set.", file=sys.stderr)
+        return None
+    target = (
+        Path(input_tables_dir)
+        / f"{line_inputs.sanitize_doc_id(str(record.get('doc_id') or 'document'))}.csv"
+    )
+    if target.exists():
+        print(
+            f"[ERROR] --text-from-record: {target} exists; not replacing an input.",
+            file=sys.stderr,
+        )
+        return None
+    line_inputs.write_table(rows, target)
+    print(f"[document] the record's text: {len(rows)} lines written to {target}")
+    return target
 
 
 def _prepare_document_json_bridge(
@@ -442,7 +497,9 @@ def _prepare_document_json_bridge(
         else:
             seed_id = doc_id
             if not seed_id:
-                data = json.loads(baseline.read_text(encoding="utf-8"))
+                # utf-8-sig: a seed saved by a Windows editor starts with a BOM, which the
+                # service's record part accepts (atrium-project#72).
+                data = json.loads(baseline.read_text(encoding="utf-8-sig"))
                 seed_id = data.get("doc_id")
             if not seed_id:
                 print(
@@ -482,13 +539,12 @@ def _collect_document_json_output(
     seed file left behind by a doc_id mismatch (see _prepare_document_json_bridge). Falls back
     to globbing *.document.json only when doc_id couldn't be determined (batch runs); zero
     files found means the stage never reached the document-json hook (e.g. no CoNLL-U was
-    produced upstream, or the hook itself raised and summarize_nt_udp.py warned and carried
-    on) -- reported, not silently swallowed either way.
+    produced upstream) -- reported, and the run fails (D13).
 
     A record byte-identical to ``baseline`` (the caller's --document-json, which seeded the
-    scratch directory) is the seed the hook never rewrote: the hook raised and summarize_nt_udp.py
-    warned and carried on. It is not copied out either, so the caller is not handed its own
-    record back as if nlp-enrich had enriched it (atrium-nlp-enrich#42).
+    scratch directory) is the seed the hook never rewrote. It is not copied out either, so the
+    caller is not handed its own record back as if nlp-enrich had enriched it
+    (atrium-nlp-enrich#42).
     """
     if doc_id:
         record = scratch_dir / f"{doc_id}.document.json"
@@ -563,7 +619,13 @@ def main(argv=None):
     parser.add_argument(
         "--strict-empty", action="store_true", help="Treat all-skipped runs as failures"
     )
-    parser.add_argument("--lang", default="cs", help="Language code passed to extraction")
+    parser.add_argument(
+        "--lang",
+        default="cs",
+        choices=("cs",),
+        help="The language: cs, the only one. The UDPipe and NameTag models (MODEL_UDPIPE, "
+        "MODEL_NAMETAG in the config) decide what is read; the service refuses any other value too.",
+    )
     parser.add_argument(
         "--teitok-enrichment",
         action="store_true",
@@ -589,6 +651,19 @@ def main(argv=None):
         default=None,
         help="Baseline ATRIUM Document JSON to read before the 'stats' stage and accrete "
         "nlp-enrich's entities/pages contribution into.",
+    )
+    parser.add_argument(
+        "--text-from-record",
+        action="store_true",
+        help="With --document-json: enrich the record's own lines[] (written as <doc_id>.csv "
+        "into INPUT_TABLES_DIR, and left there), as the service does with a record sent "
+        "without a file.",
+    )
+    parser.add_argument(
+        "--skip-untrustworthy-lines",
+        action="store_true",
+        help="Opt-in (default off; also SKIP_UNTRUSTWORTHY_LINES=true in the config): leave out "
+        "a table's rows whose categ is untrustworthy, Trash (atrium-project#72; atrium_vocab).",
     )
     parser.add_argument(
         "--document-json-out",
@@ -629,6 +704,9 @@ def main(argv=None):
     if plan["with_flexiconv"]:
         # config_api.txt writes it as ${FLEXICONV_ANNOTATE:-false}, so this survives `source`
         env["FLEXICONV_ANNOTATE"] = "true"
+    if plan["skip_untrustworthy_lines"]:
+        # the same ${...:-false} form in config_api.txt
+        env["SKIP_UNTRUSTWORTHY_LINES"] = "true"
 
     problem = _stage_python_problem(
         env, [s["name"] for s in plan["stage_plan"] if not s["skip"]], values
@@ -639,10 +717,21 @@ def main(argv=None):
             return 3
         print("[WARN] --force: running the stages anyway.", file=sys.stderr, flush=True)
 
+    if args.text_from_record:
+        if not args.document_json:
+            print("[ERROR] --text-from-record needs --document-json.", file=sys.stderr)
+            return 2
+        if _write_record_text(args.document_json, values.get("INPUT_TABLES_DIR", "")) is None:
+            return 1
+
     doc_json_scratch_dir: Optional[Path] = None
     doc_json_doc_id: Optional[str] = None
     if args.document_json or args.document_json_out:
-        doc_json_doc_id = _pipeline_doc_id(values.get("INPUT_TABLES_DIR", ""))
+        annotate = plan["with_flexiconv"] or _config_bool(values, "FLEXICONV_ANNOTATE", False)
+        doc_json_doc_id = _pipeline_doc_id(
+            values.get("INPUT_TABLES_DIR", ""),
+            values.get("TEITOK_FLEXICONV_DIR", "") if annotate else "",
+        )
         doc_json_scratch_dir = _prepare_document_json_bridge(args.document_json, doc_json_doc_id)
 
     before = _snapshot_paradata_dir(paradata_dir)
@@ -713,20 +802,32 @@ def main(argv=None):
 
     _finalize_merge(results, paradata_dir, args, before, skipped_names)
 
+    # --force runs the stages after a failed one, but a failed stage is never reported as a success
+    # (D13, atrium-project#84): the merged paradata already say `failed`, and the exit code says the
+    # same -- the first failed stage's.
+    failed_stages = [r for r in results if r.returncode != 0]
+    if failed_stages:
+        first = failed_stages[0]
+        print(
+            f"\n[FAIL] Stage(s) failed under --force: {', '.join(r.name for r in failed_stages)}; "
+            f"exiting with {first.name}'s code {first.returncode}.",
+            file=sys.stderr,
+        )
+        return first.returncode
+
     # (atrium-project#10, J4) The promise the run made and did not keep, restated on stdout
-    # where an automated caller sees it. Still exit 0: a document hook that failed degrades
-    # gracefully by design (rule 3 -- nlp-enrich's own outputs are all present and valid, and
-    # a missing upstream baseline must not fail a standalone run), so turning this into a
-    # non-zero exit would break every caller that does not use the flag's output. Detectable,
-    # not fatal.
+    # where an automated caller sees it. Since atrium-project#84 (D13) it fails the run: a
+    # record that was asked for and not written must not let the job write anything to AMČR.
+    # A missing upstream baseline is no such failure (rule 3: the record then holds
+    # nlp-enrich's part only).
     if doc_json_written is False:
         print(
             f"{DOC_JSON_NOT_WRITTEN_MARKER} — --document-json-out "
             f"{args.document_json_out} was requested but the 'stats' stage produced no "
-            f"document record; see the [document] lines on stderr for the reason. "
-            f"nlp-enrich's other outputs are unaffected.",
+            f"document record; see the [document] lines on stderr for the reason.",
             flush=True,
         )
+        return 1
 
     if empty_failures and fail_on_empty:
         print(
@@ -807,6 +908,6 @@ def _finalize_merge(
 
 
 if __name__ == "__main__":
-    # The exit code is the contract (README, "Exit codes"; the service maps it to HTTP). A bare
+    # The exit code is the contract (docs/usage.md, "Exit codes"; the service maps it to HTTP). A bare
     # main() exited 0 for every run, so a stage that failed was reported as a success.
     sys.exit(main())
