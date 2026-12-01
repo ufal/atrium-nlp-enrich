@@ -1261,3 +1261,14 @@ Documentation only; no code, test or configuration change.
 * **Tests:** the suite (`-m "not slow" --cov`) 1095 passed, 17 skipped, coverage 83.56 % (floor 70); ruff clean;
   `tools/docs_check.py` OK.
 * **Not pushed;** no release. Per-PR archives with their descriptions delivered.
+
+## 2026-12-01 (A2) — #53: v2.0.1-beta
+
+* Built on `2d0b6f5`, the re-pin commit that points the hub's reusables at `v1` = `8d0742d`
+  (atrium-project#98).
+* `CITATION.cff` 2.0.1-beta, `date-released` 2026-12-02 (the planned tag day); `para_config.txt` `v2.0.1-beta`;
+  `service/openapi.json` re-exported (`info.version` only).
+* `CONTRIBUTING.md`: the Unreleased row is now v2.0.1-beta, with this PR's changes added.
+* **Checks:** the suite (`-m "not slow" --cov`) 1095 passed, 17 skipped, coverage 83.60 % (floor 70);
+  `check_version.py --tag v2.0.1-beta --require-tag` OK; the hub's `workflow_lint.py` OK.
+* **Not pushed.**
