@@ -44,6 +44,11 @@ flexiconv, teitok-tools, xmltokenizer). ``appInfo`` stamps it as ``teitok-2``, a
   ``api_util/record_layout.py``: its ``pages[].canvas`` size the ``<surface>``s, its
   ``lines[].bbox`` box the ``<lb>``s, and the token boxes are apportioned from the line boxes
   (the header says so).
+* **A layout that cannot be used in full fails** (``doc_identity.LayoutError``; stage 4 exits 5):
+  an ALTO that cannot be read, a file that is not ALTO, a converted TEITOK or record that cannot
+  be read, relative boxes on a page of unknown size, and tokens aligned to a page out of reading
+  order (their boxes belong to another page). The TEITOK is never written with less layout than
+  its source has (D13, atrium-project#84); until 2026-12 each was a warning.
 """
 
 import bisect
@@ -60,7 +65,9 @@ from xml.sax.saxutils import escape
 
 from api_util import page_rows as _page_rows
 from api_util.bbox_scale import dpi_scale, scale_bbox_coords
+from api_util.doc_identity import LayoutError
 from api_util.ner_types import CNEC_TO_CONLL, TAGSET_ATTRIBUTE, coarse_type, tagset
+from api_util.page_boxes import SNAP_TOLERANCE, add_change
 from atrium_document import canonical_doc_id
 
 # The authority the hub's atrium_vocab.CNEC_TO_ENTITY_TYPE names
@@ -408,12 +415,10 @@ def _parse_alto(alto_path):
         if root.tag.split("}")[-1].lower() != "alto":
             # PAGE XML / hOCR share element names (Page, TextLine) but not ALTO's
             # attributes; they enter the pipeline through flexiconv (api_flexiconv.sh).
-            print(
-                f"  [Warn] {alto_path} is not ALTO (root <{root.tag.split('}')[-1]}>); "
-                "ignoring it -- convert PAGE XML / hOCR with api_flexiconv.sh",
-                file=sys.stderr,
+            raise LayoutError(
+                f"{alto_path} is not ALTO (root <{root.tag.split('}')[-1]}>): convert PAGE XML "
+                "or hOCR with api_flexiconv.sh"
             )
-            return alto_strings, alto_pages, alto_graphics, alto_blocks, alto_meta
 
         def _tag(local):
             return f"{{{ns_uri}}}{local}" if ns_uri else local
@@ -527,8 +532,12 @@ def _parse_alto(alto_path):
                             "page_idx": page_idx,
                         }
                     )
+    except LayoutError:
+        raise
     except Exception as exc:
-        print(f"  [Warn] Failed to parse ALTO {alto_path}: {exc}", file=sys.stderr)
+        # The pages and strings read so far are part of the layout only: no TEITOK is written
+        # from them (D13). Until 2026-12 a warning, and the partial layout was used.
+        raise LayoutError(f"Failed to parse ALTO {alto_path}: {exc}") from exc
     return alto_strings, alto_pages, alto_graphics, alto_blocks, alto_meta
 
 
@@ -608,8 +617,10 @@ def _align_tokens_to_alto(tokens, alto_strings):
     return bboxes
 
 
-#: Below this share of tokens aligned to a layout source, the writer warns: text and layout
-#: probably come from different readers (e.g. alto-postprocess ``text-lines`` and flexiconv).
+#: Below this share of tokens aligned to a layout source, the document fails (``LayoutError``,
+#: D13): text and layout probably come from different readers (e.g. alto-postprocess
+#: ``text-lines`` and flexiconv). Until 2026-12 the writer warned and wrote the TEITOK with the
+#: unaligned tokens' boxes missing.
 MIN_ALIGNMENT = 0.9
 
 
@@ -867,6 +878,9 @@ def parse_and_align_conllu(
     ``_resolve_pages``); a document without a layout source takes lines and pages from the
     rows (words carry it as ``_page_idx``). ``page_order`` lists every page the document has (layout pages, row pages, token
     pages), ``page_labels`` the ``pb@n`` of pages whose label is not their number.
+
+    Raises ``doc_identity.LayoutError`` when the layout source cannot be used in full (see the
+    module docstring).
     """
     alto_strings, alto_pages, alto_graphics, alto_blocks, alto_meta = _parse_alto(alto_path)
 
@@ -1032,16 +1046,18 @@ def parse_and_align_conllu(
     elif has_layout:
         print(f"  [ALTO] matched {matched}/{len(all_units)} tokens to ALTO bboxes")
     if outliers:
-        print(
-            f"  [TEITOK] {_doc_id}: {outliers} token(s) aligned to a page out of reading "
-            f"order; their boxes were dropped",
-            file=sys.stderr,
+        # Their boxes belong to another page: written without them, the tokens would lose the
+        # layout their source has (D13). Until 2026-12 the boxes were dropped with a warning.
+        raise LayoutError(
+            f"{_doc_id}: {outliers} token(s) aligned to a page out of reading order; are the "
+            f"text and the layout read from the same document version?"
         )
     if has_layout and all_units and matched / len(all_units) < MIN_ALIGNMENT:
-        print(
-            f"  [TEITOK] {_doc_id}: only {matched}/{len(all_units)} tokens align to the layout "
-            f"source; are the text and the layout read from the same document version?",
-            file=sys.stderr,
+        # The unaligned tokens would be written without the boxes their source has (D13).
+        raise LayoutError(
+            f"{_doc_id}: only {matched}/{len(all_units)} tokens align to the layout source "
+            f"(fewer than {MIN_ALIGNMENT:.0%}); are the text and the layout read from the same "
+            f"document version?"
         )
 
     page_order = set(layout_pages) | {u["_page"] for u in all_units}
@@ -1075,27 +1091,45 @@ def parse_and_align_conllu(
 
 
 class _Coords:
-    """Scales ALTO coordinates for one page and clamps what falls outside it (negative
-    values: content in the margin while ``bbox_origin="printspace"``)."""
+    """Scales ALTO coordinates for one page and snaps onto it what falls outside it by no more than
+    rounding (``page_boxes.SNAP_TOLERANCE``).
+
+    A box farther off its page raises ``LayoutError`` (D13): it cannot be carried in full, so
+    stage 4 fails the document (exit 5). It used to be clamped to 0 with a warning, which moved
+    it: content in the margin while ``bbox_origin="printspace"``, for one. Past the page's right
+    or bottom edge (when the page's extent is known) the same holds; such a box used to be
+    written as it was."""
 
     def __init__(self):
         self.page = None
         self.clamped = 0
         self.sx = self.sy = 1.0
         self.dx = self.dy = 0
+        self.width = self.height = None
 
-    def set_page(self, scale):
-        self.sx, self.sy, _, _, self.dx, self.dy, _ = scale
+    def set_page(self, scale, page=None):
+        self.sx, self.sy, self.width, self.height, self.dx, self.dy, _ = scale
+        self.page = page
 
     def fmt(self, x1, y1, x2, y2):
         scaled = _scale_bbox_str(x1, y1, x2, y2, self.sx, self.sy, self.dx, self.dy).split()
+        limits = (self.width, self.height, self.width, self.height)
         values = []
-        for v in scaled:
+        for v, limit in zip(scaled, limits, strict=True):
             n = int(v)
-            if n < 0:
+            c = max(n, 0)
+            if limit:
+                c = min(c, int(round(float(limit))))
+            if abs(c - n) > SNAP_TOLERANCE:
+                where = f"page {self.page}" if self.page is not None else "its page"
+                raise LayoutError(
+                    f"a box ({' '.join(scaled)}) lies {abs(c - n)} unit(s) off {where}"
+                    f" (extent {self.width}x{self.height}); with bbox_origin=printspace, content"
+                    f" outside the print space has no place: use bbox_origin=page"
+                )
+            if c != n:
                 self.clamped += 1
-                n = 0
-            values.append(str(n))
+            values.append(str(c))
         return " ".join(values)
 
     def fmt_str(self, raw):
@@ -1474,7 +1508,7 @@ def write_teitok_merged(
             pages.append(upto)
         pbs, figures = [], []
         for page in pages:
-            coords.set_page(scale_map.get(page, default_scale))
+            coords.set_page(scale_map.get(page, default_scale), page)
             pbs.append(pb_xml(page))
             for k, g in enumerate((g for g in alto_graphics if g["page_idx"] == page), 1):
                 figures.append(
@@ -1558,20 +1592,23 @@ def write_teitok_merged(
     if page_order and page_order[-1] > state["page"]:  # pages after the last text
         pbs, figures = open_pages(page_order[-1])
         body.extend(f"      {m}\n" for m in pbs + figures)
+    header = "\n".join(lines)
+    if coords.clamped:
+        # Rounding only (a coordinate farther off its page raised above): recorded, as /rescale does.
+        header = add_change(
+            header,
+            "snapped",
+            f"{coords.clamped} bbox coordinate(s) within {SNAP_TOLERANCE} unit of the "
+            f"{bbox_origin} edge snapped onto it",
+        )
     try:
         with open(teitok_path, "w", encoding="utf-8") as out:
-            out.write("\n".join(lines) + "\n")
+            out.write(header + "\n")
             out.write("".join(body))
             out.write("    </body>\n  </text>\n</TEI>\n")
     except Exception as exc:
         print(f"  [Error] Writing TEITOK {teitok_path}: {exc}", file=sys.stderr)
         return False
-    if coords.clamped:
-        print(
-            f"  [TEITOK] {parsed['doc_id']}: {coords.clamped} bbox coordinate(s) fell outside "
-            f"the {bbox_origin} and were clamped to 0",
-            file=sys.stderr,
-        )
     return True
 
 

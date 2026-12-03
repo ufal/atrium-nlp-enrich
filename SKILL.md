@@ -141,7 +141,10 @@ through unchanged.
 8. **Input errors**: HTTP 415 means the file type is unsupported (accepted:
    `.csv` with a `text` column, `.xlsx`, `.txt`) - convert first, do not retry.
    HTTP 422 means a supported file had unusable content (e.g. missing `text`
-   column, no non-empty rows); fix the input rather than retrying.
+   column, no non-empty rows, bytes that are not UTF-8) or a layout that cannot
+   be carried in full (a box more than one unit off its page, a page of unknown
+   size, less than 90 % of the tokens aligned to it); fix the input rather than
+   retrying.
 9. Do not bypass the API by importing the pipeline code directly; server-side
    runs produce the paradata provenance records shipped in every envelope.
 
