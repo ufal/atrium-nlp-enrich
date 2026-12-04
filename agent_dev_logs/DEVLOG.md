@@ -1342,3 +1342,21 @@ Documentation only; no code, test or configuration change.
   Status column; it now follows the d13 text in Highlights, and Status is empty, as for a released row.
 * **Checks:** `check_version.py --tag v2.0.2-beta --require-tag` passes; the fast suite passes.
 * **Not pushed.**
+
+## 2026-12-04 — the research split: experiments leave `test` for the `research` branch
+
+* **Asked (the user, 12-04):** the default branches carry the production tool only; experimental code and docs
+  live on a `research` branch in every tool repository (motyc on atrium-keyword-extract#2, `7411504181`; the user,
+  `7411736657`). Here: the NER annotation tools.
+* **Moved to `research`:** `annotation/` (the Label Studio and Doccano set-up, `GUIDELINES.md`, the label scheme in
+  XML and JSON, the four converters, `data_samples_converted/`), `tests/test_annotation_kit.py`,
+  `tests/test_annotation_converters.py`.
+* **Stays:** `api_util/ner_types.py` `ARCHAEO_TO_CONLL` and the `@archaeo` handling (the TEITOK format contract);
+  the pipeline, the service, flexiconv, `eval/lindat_probe.py`.
+* **Docs:** README (limits, documentation map), `docs/how-it-works.md`, CONTRIBUTING (the documentation table; the
+  `research` row and section under Branches; the `v2.1.0-beta` row), `.env.example`, `.gitignore`,
+  `tests/test_docs.py`; the status of plans 7 and 18.
+* **Branch:** `research` is cut from `test` before this pull request merges; afterwards it records the merge with
+  `git merge -s ours origin/test`, so later syncs from `test` keep the kit. Nothing on `research` is merged into
+  `test`.
+* **Not pushed.**
