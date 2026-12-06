@@ -1360,3 +1360,15 @@ Documentation only; no code, test or configuration change.
   `git merge -s ours origin/test`, so later syncs from `test` keep the kit. Nothing on `research` is merged into
   `test`.
 * **Not pushed.**
+
+## 2026-12-06 — the research split's pull request (#59): the record schema of the hub's `0ba471d`
+
+* **Found:** #59 moves the hub pin to `0ba471d` and re-vendors `atrium_document.schema.json`, `atrium_rocrate.py` and
+  `tests/test_atrium_rocrate.py` (atrium-project#104: the further vocabulary terms of a line,
+  `additional_categories` and `additional_category_ids`; keyword-extract#2), but `service/openapi.json` was not
+  re-exported: `build / test`, the API image's smoke and the meta-contract lane failed on the stale spec.
+* **Changed:** `service/openapi.json` re-exported; the CONTRIBUTING `v2.1.0-beta` row says the record schema accepts
+  the further terms.
+* **Checks:** the meta-contract lane (`requirements-test.txt` alone): 37 passed. The test lane
+  (`requirements.txt`, `requirements-test.txt`): 1126 passed, 17 skipped (`max-skips` 17), coverage 85 %.
+* **Not pushed.**
