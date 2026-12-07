@@ -25,7 +25,8 @@ follows a strict server-client split:
   it: pipeline stages, inputs, busy/error playbooks.
 
 For pipeline development, batch workflows, and full project documentation, see the
-[`test`](https://github.com/ufal/atrium-nlp-enrich/tree/test) branch - this branch
+[`test`](https://github.com/ufal/atrium-nlp-enrich/tree/test) branch; the kit for annotating archaeological named
+entities is on the [`research`](https://github.com/ufal/atrium-nlp-enrich/tree/research) branch. This branch
 intentionally carries only what the skill needs.
 
 ### Table of contents 📑
