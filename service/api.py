@@ -565,8 +565,9 @@ def _schema_verdict(xml_text: str) -> tuple[bool | None, List[str]]:
         from api_util.validate_teitok_xml import validate_xml_text
 
         errors = validate_xml_text(xml_text)
-    except Exception as exc:  # noqa: BLE001 - advisory field, never fatal
-        return None, [f"schema check unavailable: {exc}"]
+    except Exception:  # noqa: BLE001 - advisory field, never fatal
+        logging.exception("schema check unavailable")
+        return None, ["schema check unavailable"]
     return not errors, errors
 
 
