@@ -1088,7 +1088,8 @@ _FILE_HELP = (
 
 
 #: The statuses the enrichment endpoints refuse or fail with (§4.4), beyond the app-wide 422/500.
-_ENRICH_ERRORS = (413, 429, 502, 503, 504)
+# 409: a `paradata_job` re-run refused under ATRIUM_PARADATA_JOB_ON_RERUN=fail (atrium-project#84 Q23).
+_ENRICH_ERRORS = (409, 413, 429, 502, 503, 504)
 
 _SKIP_UNTRUSTWORTHY_HELP = (
     "Opt-in, default false (atrium-project#72). When true, a table's rows whose `categ` is "
@@ -1216,7 +1217,7 @@ async def enrich_text(payload: EnrichTextRequest, request: Request):
             "description": "The rescaled document (`format=json`), or the `.teitok.xml` file itself (`format=xml`).",
             "content": {"application/xml": {"schema": {"type": "string"}}},
         },
-        **error_responses(413),
+        **error_responses(409, 413),
     },
 )
 async def rescale(
@@ -1330,7 +1331,7 @@ async def rescale(
             "description": "The projected document (`format=json`), or the `.teitok.xml` file itself (`format=xml`).",
             "content": {"application/xml": {"schema": {"type": "string"}}},
         },
-        **error_responses(413),
+        **error_responses(409, 413),
     },
 )
 async def project_record(

@@ -1413,7 +1413,8 @@ Documentation only; no code, test or configuration change.
     * With `format=zip` it is the member `paradata/<doc_id>.paradata-job.json`, next to the action.
     * A bare XML answer (`/rescale`, `/project_record` with `format=xml`) cannot carry it, so that request is
       refused (422 `invalid_paradata_job`). A part that is not a job crate also gets 422; a re-run under
-      `ATRIUM_PARADATA_JOB_ON_RERUN=fail` gets 409.
+      `ATRIUM_PARADATA_JOB_ON_RERUN=fail` gets 409, which the four synchronous operations declare (a `/jobs` job
+      ends `failed` with that reason).
     * `service/openapi.json` is re-exported.
   * **Found and fixed:** the pipeline a request starts inherited the service's whole environment. So
     `ATRIUM_PARADATA_JOB` set on the service would have added every request's runs to one file. `_stage_env` now
