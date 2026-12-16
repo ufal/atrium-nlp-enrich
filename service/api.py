@@ -37,10 +37,13 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.background import BackgroundTask
 
 from .atrium_service import (
+    JOB_PART_DESCRIPTION,
+    ORIGINAL_NAME_DESCRIPTION,
     AtriumDocument,
     AtriumHTTPError,
     CreateAction,
     InfoBase,
+    JobCrate,
     LimitNote,
     ServiceState,
     add_cors,
@@ -52,7 +55,10 @@ from .atrium_service import (
     busy,
     check_body_size,
     error_responses,
+    job_with_action,
     operation_id,
+    parse_job_part,
+    parse_original_name,
     parse_record_part,
     read_tool_version,
     read_upload_bounded,
@@ -152,6 +158,17 @@ class NamedEntitySummary(BaseModel):
     entities: List[NamedEntity]
 
 
+#: What a response's `paradata_job` is (atrium-project#84 Q23).
+_JOB_OUT_DESC = (
+    "Only when the request sent `paradata_job`: the document's job crate with this call's run added to "
+    "nlp-enrich's block; every other block is as it was sent. Pass it to the next step. `format=zip` carries "
+    "it as `paradata/<doc_id>.paradata-job.json`."
+)
+
+#: Why a `paradata_job` is refused with an answer that is bare XML (atrium-project#84 Q23).
+_JOB_NEEDS_A_PLACE = "A paradata_job comes back in the answer, and a bare XML answer cannot carry it: ask format=json."
+
+
 class EnrichResponse(BaseModel):
     """The enriched document: TEITOK XML, entities, paradata, and the record when asked."""
 
@@ -192,6 +209,7 @@ class EnrichResponse(BaseModel):
         description="The TEITOK XSD verdict; null when it could not be checked."
     )
     teitok_schema_errors: List[str] = Field(description="The XSD diagnostics.")
+    paradata_job: Optional[JobCrate] = Field(None, description=_JOB_OUT_DESC)
     document_json: Optional[AtriumDocument] = Field(
         None,
         description=(
@@ -262,6 +280,7 @@ class RescaleResponse(BaseModel):
             "geometry, not text; they are counted in `clamped` and in the TEITOK's `<change>`."
         )
     )
+    paradata_job: Optional[JobCrate] = Field(None, description=_JOB_OUT_DESC)
 
 
 class ProjectRecordResponse(BaseModel):
@@ -292,6 +311,7 @@ class ProjectRecordResponse(BaseModel):
     limits_applied: List[LimitNote] = Field(
         description="Always empty: nothing is sampled or split."
     )
+    paradata_job: Optional[JobCrate] = Field(None, description=_JOB_OUT_DESC)
 
 
 class JobAccepted(BaseModel):
@@ -390,6 +410,8 @@ class EnrichTextRequest(BaseModel):
         False,
         description="Return a document record even when `document_json` is not sent: see `/enrich`.",
     )
+    paradata_job: Optional[Dict[str, Any]] = Field(None, description=JOB_PART_DESCRIPTION)
+    original_name: Optional[str] = Field(None, description=ORIGINAL_NAME_DESCRIPTION)
 
 
 def _enrich_200() -> Dict[str, Any]:
@@ -546,8 +568,9 @@ def _schema_verdict(xml_text: str) -> tuple[bool | None, List[str]]:
         from api_util.validate_teitok_xml import validate_xml_text
 
         errors = validate_xml_text(xml_text)
-    except Exception as exc:  # noqa: BLE001 - advisory field, never fatal
-        return None, [f"schema check unavailable: {exc}"]
+    except Exception:  # noqa: BLE001 - advisory field, never fatal
+        logging.exception("schema check unavailable")
+        return None, ["schema check unavailable"]
     return not errors, errors
 
 
@@ -598,7 +621,10 @@ async def _read_layout(filename: str, data: bytes, alto: UploadFile | None) -> L
 
 
 async def _read_text_input(
-    file: UploadFile | None, alto: UploadFile | None, document_json: UploadFile | None
+    file: UploadFile | None,
+    alto: UploadFile | None,
+    document_json: UploadFile | None,
+    original_name: str = "original",
 ):
     """What a call enriches, as ``(rows, doc_id, layout, baseline, sent, source)``: the ``file``
     upload with its layout, or -- without one -- the ``document_json`` record's own ``lines[]``
@@ -615,7 +641,7 @@ async def _read_text_input(
         layout = await _read_layout(filename, data, alto)
         rows = _normalize(filename, data)
         baseline = await _read_document_json(document_json)
-        sent = _sent(filename, data, file.content_type, alto, layout)
+        sent = _sent(filename, data, file.content_type, alto, layout, original_name)
         source = None if layout is not None and layout.kind == "teitok" else (filename, data)
         return rows, file.filename or "document", layout, baseline, sent, source
     baseline = await _read_document_json(document_json)
@@ -680,7 +706,7 @@ def _merged_paradata(result) -> Dict[str, Any]:
     return merged
 
 
-def _build_envelope(result, sent=()) -> Dict[str, Any]:
+def _build_envelope(result, sent=(), job=None) -> Dict[str, Any]:
     teitok_xml = PipelineManager.collect_teitok(result)
     merged = _merged_paradata(result)
     record = (
@@ -711,12 +737,15 @@ def _build_envelope(result, sent=()) -> Dict[str, Any]:
     # the pipeline produced none (see PipelineManager.collect_document_json).
     if result.document_json_out is not None:
         envelope["document_json"] = record
+    # atrium-project#84 Q23: the job crate, with this call's run in nlp-enrich's block.
+    if job is not None:
+        envelope["paradata_job"] = job_with_action(job, envelope["paradata"])
     return envelope
 
 
-#: AMČR distribution names (atrium-project#84). The upload is the document's original as sent:
-#: AMČR's name for that distribution is open (atrium-project#84, Q11), so it is a constant here.
-ORIGINAL_DISTRIBUTION = "original"
+#: AMČR distribution names (atrium-project#84). The upload is the document's original as sent, named
+#: by the name the workflow passes (`original_name`; `original` without one, the shared
+#: `atrium_paradata.ORIGINAL_DISTRIBUTION`; atrium-project#84, 13 December).
 RECORD_DISTRIBUTION = "atrium/document-json"
 TEITOK_DISTRIBUTION = "atr/teitok-xml"
 
@@ -755,14 +784,17 @@ def _run_action(merged, teitok_xml, sent) -> Dict[str, Any]:
     return atrium_rocrate.action_from_paradata({**merged, "inputs": inputs, "outputs": outputs})
 
 
-def _sent(name, data, media_type, alto=None, layout=None) -> List[Dict[str, Any]]:
+def _sent(
+    name, data, media_type, alto=None, layout=None, original_name="original"
+) -> List[Dict[str, Any]]:
     """What a call was sent, for its CreateAction's `object`: the upload, and a separate `alto`
-    part, each as the document's `original` by SHA-512 (never its file name). A TEITOK upload is
+    part, each as the document's original by SHA-512 (never its file name), under the name the
+    workflow passed (`original_name`, already checked by `parse_original_name`). A TEITOK upload is
     its own layout, so it is listed once."""
     del name  # a file name is not a distribution name (atrium-project#84)
-    sent = [_distribution(ORIGINAL_DISTRIBUTION, data, media_type)]
+    sent = [_distribution(original_name, data, media_type)]
     if alto is not None and layout is not None and layout.kind == "alto":
-        sent.append(_distribution(ORIGINAL_DISTRIBUTION, layout.data, "application/alto+xml"))
+        sent.append(_distribution(original_name, layout.data, "application/alto+xml"))
     return sent
 
 
@@ -778,6 +810,7 @@ async def _run_enrichment(
     skip_untrustworthy_lines=False,
     include_record=False,
     source=None,
+    job=None,
 ) -> tuple[Any, str, Any]:
     loop = asyncio.get_event_loop()
     try:
@@ -807,9 +840,10 @@ async def _run_enrichment(
             action = _run_action(
                 _merged_paradata(result), PipelineManager.collect_teitok(result), sent
             )
-            zip_path = PipelineManager.zip_workspace_output(result, action)
+            job_out = job_with_action(job, action) if job is not None else None
+            zip_path = PipelineManager.zip_workspace_output(result, action, job_out)
             return zip_path, "zip", result
-        envelope = _build_envelope(result, sent)
+        envelope = _build_envelope(result, sent, job)
         return envelope, "json", result
     except PipelineError as exc:
         # A run that succeeded and left no provenance, or a record it cannot read (D13)
@@ -818,6 +852,20 @@ async def _run_enrichment(
     except Exception:
         PipelineManager.cleanup(result)
         raise
+
+
+async def _read_job_part(
+    part: UploadFile | None, answer_format: str = "json"
+) -> Dict[str, Any] | None:
+    """The document's job crate a request carries (atrium-project#84 Q23), read and checked before any
+    work, or None. One that is not a job crate is refused (422 `invalid_paradata_job`), and so is one
+    sent with a `format=xml` answer, which has no place for it."""
+    if part is None:
+        return None
+    job = parse_job_part(await read_upload_bounded(part, MAX_UPLOAD.get(), "paradata_job"))
+    if job is not None and answer_format == "xml":
+        raise AtriumHTTPError(422, _JOB_NEEDS_A_PLACE, reason="invalid_paradata_job")
+    return job
 
 
 def _check_rows(rows) -> None:
@@ -846,6 +894,7 @@ async def _enrich_common(
     skip_untrustworthy_lines=False,
     include_record=False,
     source=None,
+    job=None,
 ):
     _validate_params(lang)
     _check_rows(rows)
@@ -869,6 +918,7 @@ async def _enrich_common(
             skip_untrustworthy_lines=skip_untrustworthy_lines,
             include_record=include_record,
             source=source,
+            job=job,
         )
     finally:
         await _semaphore.release()
@@ -896,6 +946,7 @@ async def _run_job_background(
     skip_untrustworthy_lines=False,
     include_record=False,
     source=None,
+    job_crate=None,
 ):
     try:
         # "queued" until the job holds a slot (atrium-project#53): it used to report
@@ -915,6 +966,7 @@ async def _run_job_background(
                 skip_untrustworthy_lines=skip_untrustworthy_lines,
                 include_record=include_record,
                 source=source,
+                job=job_crate,
             )
             PipelineManager.cleanup(result)
             job.result = data
@@ -1046,7 +1098,8 @@ _FILE_HELP = (
 
 
 #: The statuses the enrichment endpoints refuse or fail with (§4.4), beyond the app-wide 422/500.
-_ENRICH_ERRORS = (413, 429, 502, 503, 504)
+# 409: a `paradata_job` re-run refused under ATRIUM_PARADATA_JOB_ON_RERUN=fail (atrium-project#84 Q23).
+_ENRICH_ERRORS = (409, 413, 429, 502, 503, 504)
 
 _SKIP_UNTRUSTWORTHY_HELP = (
     "Opt-in, default false (atrium-project#72). When true, a table's rows whose `categ` is "
@@ -1101,8 +1154,18 @@ async def enrich(
     teitok_enrichment: bool = Form(False, description=_TEITOK_ENRICHMENT_HELP),
     skip_untrustworthy_lines: bool = Form(False, description=_SKIP_UNTRUSTWORTHY_HELP),
     include_record: bool = Form(False, description=_INCLUDE_RECORD_HELP),
+    paradata_job: UploadFile = File(  # noqa: B008
+        None,
+        description=JOB_PART_DESCRIPTION,
+        json_schema_extra={"contentMediaType": "application/json"},
+    ),
+    original_name: Optional[str] = Form(None, description=ORIGINAL_NAME_DESCRIPTION),  # noqa: B008
 ):
-    rows, doc_id, layout, baseline, sent, source = await _read_text_input(file, alto, document_json)
+    source_name = parse_original_name(original_name)
+    job = await _read_job_part(paradata_job)
+    rows, doc_id, layout, baseline, sent, source = await _read_text_input(
+        file, alto, document_json, source_name
+    )
     return await _enrich_common(
         rows,
         doc_id,
@@ -1115,6 +1178,7 @@ async def enrich(
         skip_untrustworthy_lines=skip_untrustworthy_lines,
         include_record=include_record,
         source=source,
+        job=job,
     )
 
 
@@ -1132,6 +1196,8 @@ async def enrich_text(payload: EnrichTextRequest, request: Request):
     """
     # The body is bounded like an upload (atrium-project#53): it had no size limit at all.
     await check_body_size(request, MAX_UPLOAD.get(), "Request body")
+    source_name = parse_original_name(payload.original_name)
+    job = parse_job_part(payload.paradata_job)
     rows: List[Dict[str, Any]] = []
     for i, item in enumerate(payload.lines, start=1):
         if isinstance(item, str):
@@ -1150,9 +1216,10 @@ async def enrich_text(payload: EnrichTextRequest, request: Request):
         payload.format,
         baseline_bytes,
         teitok_enrichment=payload.teitok_enrichment,
-        sent=_sent("lines.json", lines, "application/json"),
+        sent=_sent("lines.json", lines, "application/json", original_name=source_name),
         skip_untrustworthy_lines=payload.skip_untrustworthy_lines,
         include_record=payload.include_record,
+        job=job,
     )
 
 
@@ -1165,7 +1232,7 @@ async def enrich_text(payload: EnrichTextRequest, request: Request):
             "description": "The rescaled document (`format=json`), or the `.teitok.xml` file itself (`format=xml`).",
             "content": {"application/xml": {"schema": {"type": "string"}}},
         },
-        **error_responses(413),
+        **error_responses(409, 413),
     },
 )
 async def rescale(
@@ -1175,6 +1242,12 @@ async def rescale(
     scale: float | None = Form(None),
     format: RescaleFormat = Form("json"),  # noqa: B008
     fix_names: bool = Form(True),
+    paradata_job: UploadFile = File(  # noqa: B008
+        None,
+        description=JOB_PART_DESCRIPTION
+        + " Only with `format=json`: the `.teitok.xml` answer cannot carry it (422).",
+        json_schema_extra={"contentMediaType": "application/json"},
+    ),
 ):
     """Rescale a TEITOK document's coordinates to page images of another size.
 
@@ -1211,6 +1284,7 @@ async def rescale(
             detail=f"width and height must be integers between 1 and {max_dim} (MAX_RESCALE_DIM).",
         )
 
+    job = await _read_job_part(paradata_job, format)
     data = await read_upload_bounded(file, MAX_UPLOAD.get(), "Upload")
     try:
         xml_text = data.decode("utf-8-sig")
@@ -1258,6 +1332,8 @@ async def rescale(
         result["teitok_xml"],
         result["limits_applied"],
     )
+    if job is not None:
+        result["paradata_job"] = job_with_action(job, result["paradata"])
     return JSONResponse(result)
 
 
@@ -1270,7 +1346,7 @@ async def rescale(
             "description": "The projected document (`format=json`), or the `.teitok.xml` file itself (`format=xml`).",
             "content": {"application/xml": {"schema": {"type": "string"}}},
         },
-        **error_responses(413),
+        **error_responses(409, 413),
     },
 )
 async def project_record(
@@ -1283,6 +1359,12 @@ async def project_record(
         json_schema_extra={"contentMediaType": "application/json"},
     ),
     format: ProjectFormat = Form("json"),  # noqa: B008
+    paradata_job: UploadFile = File(  # noqa: B008
+        None,
+        description=JOB_PART_DESCRIPTION
+        + " Only with `format=json`: the `.teitok.xml` answer cannot carry it (422).",
+        json_schema_extra={"contentMediaType": "application/json"},
+    ),
 ):
     """Project a finished record onto its TEITOK file (atrium-project#70, flexiconv#1).
 
@@ -1297,6 +1379,7 @@ async def project_record(
     ``teitok-2`` output, or not valid. Off AMČR's production chain, whose stored TEITOK keeps
     linguistics and layout only. ``format=json`` carries the call's ``paradata`` (its CreateAction).
     """
+    job = await _read_job_part(paradata_job, format)
     data = await read_upload_bounded(file, MAX_UPLOAD.get(), "Upload")
     try:
         xml_text = data.decode("utf-8-sig")
@@ -1327,17 +1410,18 @@ async def project_record(
         (TEITOK_DISTRIBUTION, data, "application/xml"),
         (RECORD_DISTRIBUTION, record_bytes, "application/json"),
     ]
-    return JSONResponse(
-        {
-            "doc_id": record.get("doc_id"),
-            "teitok_xml": out,
-            "report": report,
-            "schema_valid": valid,
-            "schema_errors": errors,
-            "paradata": transform_action("project_record", {}, sent, out),
-            "limits_applied": [],
-        }
-    )
+    answer = {
+        "doc_id": record.get("doc_id"),
+        "teitok_xml": out,
+        "report": report,
+        "schema_valid": valid,
+        "schema_errors": errors,
+        "paradata": transform_action("project_record", {}, sent, out),
+        "limits_applied": [],
+    }
+    if job is not None:
+        answer["paradata_job"] = job_with_action(job, answer["paradata"])
+    return JSONResponse(answer)
 
 
 @app.post(
@@ -1360,11 +1444,22 @@ async def submit_job(
     teitok_enrichment: bool = Form(False, description=_TEITOK_ENRICHMENT_HELP),
     skip_untrustworthy_lines: bool = Form(False, description=_SKIP_UNTRUSTWORTHY_HELP),
     include_record: bool = Form(False, description=_INCLUDE_RECORD_HELP),
+    paradata_job: UploadFile = File(  # noqa: B008
+        None,
+        description=JOB_PART_DESCRIPTION
+        + " It comes back in the job's result (`GET /jobs/{job_id}/result`).",
+        json_schema_extra={"contentMediaType": "application/json"},
+    ),
+    original_name: Optional[str] = Form(None, description=ORIGINAL_NAME_DESCRIPTION),  # noqa: B008
 ):
     _validate_params(lang)
+    source_name = parse_original_name(original_name)
+    job_crate = await _read_job_part(paradata_job)
     # Read here, not in the background task: the UploadFile's spooled temp file is tied
     # to the request and is closed once this handler returns (#10 J3).
-    rows, doc_id, layout, baseline, sent, source = await _read_text_input(file, alto, document_json)
+    rows, doc_id, layout, baseline, sent, source = await _read_text_input(
+        file, alto, document_json, source_name
+    )
     # Refused now, with the synchronous endpoints' answer, rather than accepted as a job
     # that the pipeline then fails or runs over MAX_WORDS (atrium-project#53).
     _check_rows(rows)
@@ -1403,6 +1498,7 @@ async def submit_job(
             skip_untrustworthy_lines=skip_untrustworthy_lines,
             include_record=include_record,
             source=source,
+            job_crate=job_crate,
         )
     )
     return {"job_id": job.job_id, "status": "queued"}

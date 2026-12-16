@@ -1,5 +1,5 @@
 # 📓 atrium-nlp-enrich — agent_dev_logs/DEVLOG.md (timeline index)
-> _NLP enrichment of OCR text lines: UDPipe, NameTag, statistical keywords, TEITOK. 2 open issues: #7 and #18 (deferred past the pilot, atrium-project#67). #42 (TEITOK layout from a born-digital record) closed 2026-10-21 after `v1.1.0-beta`–`v1.1.2-beta`; #41 closed 2026-10-13 (both pairs removed 2026-11-19). The LLM and vocabulary half left for atrium-keyword-extract on 2026-10-01 (#6 is now keyword-extract#2). **v1.2.0-beta** (2026-10-26, the CLI and the service read the same inputs) · **v1.3.0-beta** (2026-10-29, the two give the same results) · **Starting set of the pilot phase: v1.3.3-beta** (`b0e80ca`, 2026-11-04; immutable, with `images.json`; atrium-project#77) · **v1.3.4-beta** (11-06, the Galaxy entry point) · **v2.0.0-beta** (2026-11-28, `328da74`: record 2.0, layout from the record, atrium-project#84's decision 1; immutable, with `images.json`). `test` = `master` = the tag. Hub workflows pinned to `ff0a8ea` (`v1`). Latest entry: 2026-11-28 (v2.0.0-beta released). **v1.1.0-beta** (2026-10-18, `9c126a5`) was published mutable, and its tag name was used once before, on 10-09. Immutable releases are on since 2026-10-19 (atrium-project#72): `v1.1.1-beta` is the first. TEITOK work is coordinated in [`plans/teitok_conformance_plan.md`](plans/teitok_conformance_plan.md)._
+> _NLP enrichment of OCR text lines: UDPipe, NameTag, statistical keywords, TEITOK. 2 open issues: #7 and #18 (deferred past the pilot, atrium-project#67). #42 (TEITOK layout from a born-digital record) closed 2026-10-21 after `v1.1.0-beta`–`v1.1.2-beta`; #41 closed 2026-10-13 (both pairs removed 2026-11-19). The LLM and vocabulary half left for atrium-keyword-extract on 2026-10-01 (#6 is now keyword-extract#2). **v1.2.0-beta** (2026-10-26, the CLI and the service read the same inputs) · **v1.3.0-beta** (2026-10-29, the two give the same results) · **Starting set of the pilot phase: v1.3.3-beta** (`b0e80ca`, 2026-11-04; immutable, with `images.json`; atrium-project#77) · **v1.3.4-beta** (11-06, the Galaxy entry point) · **v2.0.0-beta** (2026-11-28, `328da74`: record 2.0, layout from the record, atrium-project#84's decision 1; immutable, with `images.json`). Then **v2.0.1-beta** (12-02) and **v2.0.2-beta** (12-04). `test` = `3aa093d`: the research split (#59) and its docs commit, unreleased until 2.1.0-beta; `master` = `5b67e3a` (#59) catches up with the release pull request. `research` holds the annotation kit and takes the files `test` updated by name at each tag release. Hub workflows pinned to `0ba471d` (`v1`). Latest entry: 2026-12-09 (atrium-project#84 Q23: the job crate through every call; not pushed). **v1.1.0-beta** (2026-10-18, `9c126a5`) was published mutable, and its tag name was used once before, on 10-09. Immutable releases are on since 2026-10-19 (atrium-project#72): `v1.1.1-beta` is the first. TEITOK work is coordinated in [`plans/teitok_conformance_plan.md`](plans/teitok_conformance_plan.md)._
 > _Per-issue detail: `digests/{id}.digest.md` · `plans/{id}.plan.md` · `issues/` exports (source of truth). The #6 saga (April→September) is condensed below; its full record moved with the issue to atrium-keyword-extract (`agent_dev_logs/digests/2.digest.md`). Cross-repo/hub history lives in `ufal/atrium-project/agent_dev_logs/DEVLOG.md` (deduplicated out of this file)._
 
 ## 2026-04-17
@@ -1385,3 +1385,103 @@ Documentation only; no code, test or configuration change.
   CONTRIBUTING and the logs by name, and keeps its own `.env.example`, `.gitignore`, README, `docs/how-it-works.md` and
   `tests/test_docs.py`; checked on a throwaway branch: no file deleted, and a rebase afterwards changes nothing.
 * **Not pushed.**
+
+## 2026-12-06 — before 2.1.0-beta: the annotation kit linked where it is
+
+* **Asked (the user, 12-06):** review `test`, `master` and `research` and close the gaps before 2.1.0-beta; `research`
+  never tracks `test` and takes the files `test` updated by name at each tag release.
+* **Found:** #59 merged; `test` = `3aa093d` (with the docs commit after it), `master` = `5b67e3a` (the release pull
+  request closes the gap); `research` (`c767c1f`) synced from `3aa093d` by file, no file lost, no old pin. Nothing in
+  the repository linked the kit on `research`; digest 18 still said the kit's housekeeping was "on `test`".
+* **Docs:** the README's "On the `research` branch" section links the kit and its guidelines; the `v2.1.0-beta` row
+  links the branch; CONTRIBUTING's research section says how it is synced.
+* **Logs:** Status lines in digests 7 and 18; refresh notes in plans 7 and 18.
+* **The sync at each tag:** the pull request carries this repository's script, rehearsed with this branch standing in
+  for `v2.1.0-beta`.
+* **Not pushed.**
+
+## 2026-12-09 — atrium-project#84 Q23: the job crate through every call that returns paradata
+
+* **Asked (the user, 12-08/09):** every service operation that returns paradata takes and returns the hub's job
+  crate (one block per service, merged into `paradata/<distribution>`). The CLI and the service must give the same
+  provenance.
+* **Done (not pushed):**
+  * The shared modules are re-vendored from the hub's #84 Q23 commits.
+  * `paradata_job` is taken by `/enrich`, `/jobs` (returned by `GET /jobs/{id}/result`), `/rescale` and
+    `/project_record` as a form part, and by `/enrich_text` as a JSON member. It is checked before any work, and the
+    crate comes back with the call's run in nlp-enrich's block.
+    * With `format=zip` it is the member `paradata/<doc_id>.paradata-job.json`, next to the action.
+    * A bare XML answer (`/rescale`, `/project_record` with `format=xml`) cannot carry it, so that request is
+      refused (422 `invalid_paradata_job`). A part that is not a job crate also gets 422; a re-run under
+      `ATRIUM_PARADATA_JOB_ON_RERUN=fail` gets 409, which the four synchronous operations declare (a `/jobs` job
+      ends `failed` with that reason).
+    * `service/openapi.json` is re-exported.
+  * **Found and fixed:** the pipeline a request starts inherited the service's whole environment. So
+    `ATRIUM_PARADATA_JOB` set on the service would have added every request's runs to one file. `_stage_env` now
+    removes it. The hub's matching fix: a run that writes no paradata file joins only a job crate it is given.
+  * `.env.example` documents `ATRIUM_PARADATA_JOB` and `ATRIUM_PARADATA_JOB_ON_RERUN`.
+  * Docs:
+    * `service/README.md`: the field, the zip member, the errors and the setting;
+    * `docs/reference/paradata.md`: a new "The document's job crate" section;
+    * `docs/usage.md`: the merged record's own `inputs` and `outputs`;
+    * the CONTRIBUTING `v2.1.0-beta` row.
+* **Tests:**
+  * 11 in `tests/test_api_contract.py`, covering each operation, the zip, `/jobs`, the refusals, the re-run policy
+    and the environment;
+  * one in `tests/test_run_pipeline.py`: the merged record names the run's own inputs and outputs and replaces its
+    stages in the job crate.
+  * The fast lane gives 1182 passed, 17 skipped.
+* **Not pushed;** the pins move after the hub merges.
+
+## 2026-12-14 — atrium-project#84: ARÚP's answers of 13 December
+
+* **Answered (motyc, 12-13, [atrium-project#84](https://github.com/ufal/atrium-project/issues/84#issuecomment-7677181580)):**
+  2 (a), no invented content on a real id; 4 (a), AMČR stores the record as the builder writes it; 5 (a), physical
+  page numbers only; 6 (a), the original's name is whatever the workflow passes in.
+* **Built (not pushed):**
+  * `/enrich`, `/enrich_text` (a member) and `/jobs` take `original_name`; the paradata name the upload and its
+    `alto` part by it (`original` without one; 422 `invalid_original_name`). `service/openapi.json` re-exported,
+    `service/README.md`, the CONTRIBUTING row.
+  * The `two_column` record fixture is numbered `1`/`2` (it was `i`/`ii`), and its tests follow; one test id is
+    the synthetic `CTX000000042`.
+  * The shared modules re-vendored.
+* **Checked:** `/enrich`'s answer gives the stored bytes back (`record_from_answer.py`). The fast lane gives 1193
+  passed, 17 skipped; ruff is clean.
+* **Not pushed;** the pins move after the hub merges.
+
+## 2026-12-14 — v2.1.0-beta prepared (atrium-project#77)
+
+* **Asked (the user, 12-14):** the release check before the pilot handover, and the version bump for the tag.
+* **Merged before it:** the research split, the job crate, ARÚP's answers of 13 December (atrium-project#84), all on
+  `test` with green checks; the hub's `v1` (`a27c78f`) pinned, the shared modules identical to the hub's.
+* **Changed:** `CITATION.cff` (`2.1.0-beta`; `date-released` is the tag day), `para_config.txt`, `service/openapi.json`
+  re-exported (the version only). The CONTRIBUTING `v2.1.0-beta` row: Status empty, as for a released row.
+* **Checks:** `check_version.py --tag v2.1.0-beta --require-tag` passes; the fast suite gives 1192 passed, 17 skipped.
+* **Not pushed;** the tag waits for motyc's agreement on atrium-project#77.
+
+## 2026-12-14 — the shared modules re-vendored for docproc 1.1 (ARUP-CAS/aiscr-docs-pipeline#21, #22)
+
+* The hub's docproc 1.1 change, copied as it is: `atrium_page_selection.py` reads 1.1's routing (`forced`,
+  `atr_pages`, `select_pages(..., assembled=)`); `atrium_paradata.py`/`atrium_rocrate.py` name the ATR's docproc of
+  the forced pages `docproc-atr` (not stored); the record schema's and the service's wording of the routing.
+  `service/openapi.json` re-exported (descriptions only). No logic of this tool changes.
+* **Not pushed;** the hub pins move with the copies once the hub commit exists.
+
+## 2026-12-15 — tool ids of unreleased builds (ARUP-CAS/aiscr-docs-pipeline#13)
+
+* **Re-vendored from the hub:** `atrium_rocrate.py` and `tests/test_atrium_rocrate.py`. A run's tool is its release
+  page only for a released version; a build whose version names its commit (`git-<sha>`, `0.1.0.dev0+<sha>`) is
+  `<repository>/tree/<sha>`, any other development version its repository. The cluster run of 15 December had named
+  the ATR's dev build and the hub's assemble step by release pages that do not exist. No logic of this tool changes.
+* **Not pushed;** the hub pins move with the copies once the hub commit exists.
+
+## 2026-12-15 (second round) — before v2.1.0-beta: the ATR's run in the job crate
+
+* **Re-vendored from the hub:** `atrium_paradata.py`, `atrium_rocrate.py` and `tests/test_atrium_rocrate.py`.
+  `atrium_rocrate.py --job-add-atr CRATE --atr-output FILE [--atr-stored] [--original-sha512 HEX]` adds the open
+  ATR's run to a document's job crate from the ATR's own RO-Crate (`atrium_paradata.atr_run_record`): the ATR and
+  its components with their own licences, a dated run, the original by name and SHA-512, and the exact bytes it
+  wrote as `atr/docproc-json` (stored) or `docproc-atr` (not stored). The stored docproc's paradata no longer name
+  an "unidentified" ATR run (aiscr-docs-pipeline#13).
+* **Release row:** `CONTRIBUTING.md`'s `v2.1.0-beta` row names the docproc 1.1 and ATR work.
+* **Not pushed;** the hub pins move with the copies once the hub commit exists.
