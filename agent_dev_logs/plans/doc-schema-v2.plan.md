@@ -203,6 +203,17 @@ atrium-project#84 round 8 (comment 3's update): `forms` gone, decode verdicts ap
   still match. `docs/reference/paradata.md`, `docs/reference/outputs.md` and `docs/usage.md` follow.
 - Not changed: the merged record's name (`<run_id>_nlp-enrich_pipeline-run.json`), the runner's own file.
 
+## Status — 12-17: NameTag in chunks; run 7678818 against #70
+
+- **Run 7678818** (on `d6641bd`, before #70): 12 chains stopped in the merge (NameTag tags surface tokens; the shortfall
+  equalled the range count in all 6 documents), which #70 fixed (merged 12-16 19:44); 4 stopped in NameTag's single
+  request (HTTP 400 on CTX201400303's 8.1 MB and a 3.8 MB CoNLL-U; 1.75 MB passed).
+- **Built (`test-schema-adapt`):** `call_nametag.py` sends requests of whole sentences under `NAMETAG_CHUNK_BYTES`
+  (`tool_limits.py`, default 1,000,000), a sentence over it alone, never cut, and joins the results in order;
+  `api_3_nt.sh` records a `split` note (`nametag_chunk_bytes`) when it took more than one request. `.env.example`, the
+  service README's Limits table, `docs/configuration.md` and `docs/how-it-works.md` follow.
+- **Re-vendored:** `atrium_assemble.py` and its test (aiscr-docs-pipeline#13).
+
 ## Depends on
 
 _(11-19: Kate's answer given (11-12); ocr-postprocess's slice and the hub tasks are on `test`.)_

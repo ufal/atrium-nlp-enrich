@@ -1485,3 +1485,28 @@ Documentation only; no code, test or configuration change.
   an "unidentified" ATR run (aiscr-docs-pipeline#13).
 * **Release row:** `CONTRIBUTING.md`'s `v2.1.0-beta` row names the docproc 1.1 and ATR work.
 * **Not pushed;** the hub pins move with the copies once the hub commit exists.
+
+## 2026-12-16 — #70 merged: NameTag's tags merged by surface token; a record's `pt` is a point
+
+* **Merged** into `test` and `master` at 19:44 (`c6351a4`), every check green: `merge_and_write` counts tokens (a range's
+  words share its tag, the later ones `I-`), `page_rows.token_pages`, and `user_unit` only for information in the
+  TEITOK writer and the record layout.
+* **Cluster run 7678818** started at 19:03 on `d6641bd`, before this merge: 12 of its chains stopped in this merge.
+
+## 2026-12-17 — the round `test-schema-adapt`: NameTag in requests of whole sentences
+
+* **Why:** run 7678818 stopped 4 chains in stage 3: NameTag answered HTTP 400 to a whole report's CoNLL-U in one
+  request (3.8 MB and 8.1 MB; 1.75 MB passed). UDPipe was already chunked (`call_udpipe.process_chunk`).
+* **Built:** `call_nametag.conllu_sentences`, `chunk_conllu` and `call_nametag_chunked`: requests of whole sentences
+  under `NAMETAG_CHUNK_BYTES` (a new limit, default 1,000,000; a sentence over it alone), the results joined in order
+  into the answer `write_tsv_files` reads, a failed request failing the document as before (`lindat_errors`);
+  `--chunk-bytes` and `--requests-out`; `api_3_nt.sh` records the `split` note.
+* **Tests:** `tests/test_nametag_chunks.py` (whole sentences, every request under the limit, a chunked answer equal to
+  a single request's, the oversize sentence alone, pages, a refused chunk, the command line's count, the default);
+  the limits and env contracts. Offline replay of stage 3 against a local stand-in NameTag that refuses over 1.75 MB:
+  a 2.1 MB CoNLL-U in 3 requests, 36,000 of 36,000 tokens written, the `split` note in the paradata.
+* **Re-vendored:** `atrium_assemble.py` and `tests/test_atrium_assemble.py`, the pipeline's assemble step that AMČR's
+  worker imports (ARUP-CAS/aiscr-docs-pipeline#13), registered in `ruff.toml`. Not used by this tool; the test's
+  schema check is not defined here (no docproc schema), so no skip is added. The pins move with
+  `scripts/pin_hub_reusables.py` once the hub's pull request merges and `v1` moves.
+* **Not pushed.**

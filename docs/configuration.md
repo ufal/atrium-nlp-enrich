@@ -86,7 +86,8 @@ stage after `stats` ([record projection](reference/teitok.md#record-projection-o
 `TIMEOUT`, `MAX_RETRIES` and `WORD_CHUNK_LIMIT` are limits. For an API job each is also an
 environment setting (`LINDAT_TIMEOUT_S`, `LINDAT_MAX_RETRIES` and `WORD_CHUNK_LIMIT`), which wins over this file, and
 `GET /info` reports the value in force; see [service/README.md, Limits](../service/README.md#limits) for every limit
-of the service.
+of the service. `NAMETAG_CHUNK_BYTES` (default 1000000) is an environment setting only: the UTF-8 bytes of CoNLL-U per
+NameTag request, a longer one being sent in requests of whole sentences and tagged in full.
 
 ## Stage 4 output flags
 
