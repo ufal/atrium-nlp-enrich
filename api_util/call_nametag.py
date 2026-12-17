@@ -5,6 +5,12 @@ annotations, and write per-page TSV files. Retries automatically on network erro
 
 Pages are the source's pages (``api_util/page_rows.py``), not UDPipe's chunks.
 
+A CoNLL-U over ``NAMETAG_CHUNK_BYTES`` (``tool_limits.py``) goes to NameTag in several requests, each
+of whole sentences under the limit, in order; their results are joined into one answer and tagged in
+full. A sentence over the limit is sent alone, never cut. NameTag refused a whole document's 3.8 MB and
+8.1 MB with HTTP 400 (cluster run 7678818, 16 December). ``--requests-out`` writes how many requests
+were sent and the limit, so the stage records the ``split`` note (``api_3_nt.sh``).
+
 Exit codes (``api_util/lindat_errors.py``, atrium-nlp-enrich#41): 0 written; 1 no CoNLL-U input;
 6 NameTag did not answer after the retries; 7 every attempt timed out; 8 NameTag refused the request
 (a 4xx). For 6, 7 and 8 the first line on stderr names the cause.
@@ -106,6 +112,71 @@ def call_nametag(
     )
     resp.raise_for_status()
     return resp.json()
+
+
+def conllu_sentences(conllu_text: str) -> list[str]:
+    """The CoNLL-U's sentences in order, each its comment and token lines (blank lines separate them)."""
+    blocks: list[str] = []
+    current: list[str] = []
+    for line in conllu_text.splitlines():
+        if line.strip():
+            current.append(line)
+        elif current:
+            blocks.append("\n".join(current))
+            current = []
+    if current:
+        blocks.append("\n".join(current))
+    return blocks
+
+
+def chunk_conllu(conllu_text: str, limit_bytes: int) -> list[str]:
+    """The CoNLL-U as requests of whole sentences, each under ``limit_bytes`` UTF-8 bytes, in order; a
+    sentence over the limit is a request of its own (never cut). One request when it fits."""
+    chunks: list[str] = []
+    current: list[str] = []
+    size = 0
+    for block in conllu_sentences(conllu_text):
+        cost = len(block.encode("utf-8")) + 2  # the block and the blank line after it
+        if current and size + cost > limit_bytes:
+            chunks.append("\n\n".join(current) + "\n\n")
+            current, size = [], 0
+        current.append(block)
+        size += cost
+    if current:
+        chunks.append("\n\n".join(current) + "\n\n")
+    return chunks or [conllu_text]
+
+
+def call_nametag_chunked(
+    session: requests.Session,
+    conllu_text: str,
+    model: str,
+    url: str,
+    timeout: int,
+    limit_bytes: int,
+) -> tuple[dict, int]:
+    """NameTag's answer for the whole CoNLL-U, sent in requests of whole sentences under ``limit_bytes``
+    (``chunk_conllu``), and the number of requests. The results are joined in order, so the answer reads
+    as a single request's; any request that fails raises, as ``call_nametag`` does."""
+    chunks = chunk_conllu(conllu_text, limit_bytes)
+    answer: dict = {}
+    results: list[str] = []
+    for chunk in chunks:
+        part = call_nametag(session, chunk, model, url, timeout)
+        if not answer:
+            answer = dict(part)
+        result = str(part.get("result") or "").strip("\n")
+        if result:
+            results.append(result)
+    answer["result"] = "\n\n".join(results) + ("\n" if results else "")
+    return answer, len(chunks)
+
+
+def chunk_limit() -> int:
+    """The effective ``NAMETAG_CHUNK_BYTES`` (``tool_limits.py``)."""
+    import tool_limits  # noqa: PLC0415  (the repo root is on sys.path)
+
+    return int(tool_limits.NAMETAG_CHUNK_BYTES.get())
 
 
 # ── sent_id → page mapping ────────────────────────────────────────────────────
@@ -230,6 +301,17 @@ def main() -> None:
     parser.add_argument("--timeout", type=int, default=60)
     parser.add_argument("--retries", type=int, default=5)
     parser.add_argument(
+        "--chunk-bytes",
+        type=int,
+        default=None,
+        help="UTF-8 bytes of CoNLL-U per request (default: NAMETAG_CHUNK_BYTES, tool_limits.py)",
+    )
+    parser.add_argument(
+        "--requests-out",
+        default=None,
+        help="write '<requests> <chunk bytes>' here: the stage records a split note when it is over 1",
+    )
+    parser.add_argument(
         "--text-dir",
         default=os.environ.get("TEMP_TXT_DIR") or None,
         help="stage 1's TEMP_TXT_DIR: where <doc>.rows.tsv is when it is not next to --input",
@@ -255,11 +337,16 @@ def main() -> None:
     with open(args.input, "r", encoding="utf-8") as fh:
         conllu_text = fh.read()
 
+    limit_bytes = args.chunk_bytes if args.chunk_bytes is not None else chunk_limit()
+    if limit_bytes < 1:
+        parser.error("--chunk-bytes must be at least 1")
     print(f"  [NameTag] Sending {doc_id} ({len(token_pages)} sentences)...")
 
     session = get_robust_session(args.retries)
     try:
-        response_json = call_nametag(session, conllu_text, args.model, args.url, args.timeout)
+        response_json, n_requests = call_nametag_chunked(
+            session, conllu_text, args.model, args.url, args.timeout, limit_bytes
+        )
     except requests.exceptions.RequestException as exc:
         # The cause first, as one line the service puts at the start of its error (#41).
         print(
@@ -268,6 +355,14 @@ def main() -> None:
         )
         print(f"[Error] NameTag failed permanently for {doc_id}.", file=sys.stderr)
         sys.exit(lindat_errors.classify(exc))
+
+    if n_requests > 1:
+        print(
+            f"  [NameTag] {doc_id}: {n_requests} requests of whole sentences under {limit_bytes} bytes"
+        )
+    if args.requests_out:
+        with open(args.requests_out, "w", encoding="utf-8") as fh:
+            fh.write(f"{n_requests} {limit_bytes}\n")
 
     n_pages = write_tsv_files(response_json, token_pages, args.output_dir, doc_id)
     print(f"  [NameTag] Written {n_pages} page TSV file(s) → {args.output_dir}")

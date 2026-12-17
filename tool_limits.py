@@ -64,6 +64,11 @@ MAX_RESCALE_DIM = limit(
 #: Words per UDPipe request; a longer text is sent in pieces cut at a line end and
 #: annotated in full → ``split`` note (config_api.txt ``WORD_CHUNK_LIMIT``).
 WORD_CHUNK_LIMIT = limit("WORD_CHUNK_LIMIT", 900, unit="words", minimum=1)
+#: UTF-8 bytes of CoNLL-U per NameTag request; a longer CoNLL-U is sent in requests of whole
+#: sentences under it and tagged in full → ``split`` note. A sentence over it is sent alone, never cut.
+#: NameTag refused a whole document's 3.8 MB and 8.1 MB with HTTP 400 and took 1.75 MB (cluster run
+#: 7678818, 16 December).
+NAMETAG_CHUNK_BYTES = limit("NAMETAG_CHUNK_BYTES", 1000000, unit="bytes", minimum=1)
 #: Per-request timeout of one UDPipe or NameTag call (config_api.txt ``TIMEOUT``); a
 #: timeout is retried. When every attempt timed out the stage fails → 504
 #: ``limit_exceeded`` naming this limit (atrium-nlp-enrich#41).
@@ -120,6 +125,7 @@ LIMITS = LimitSet(
     JOB_TTL_S,
     MAX_RESCALE_DIM,
     WORD_CHUNK_LIMIT,
+    NAMETAG_CHUNK_BYTES,
     LINDAT_TIMEOUT_S,
     LINDAT_MAX_RETRIES,
     NE_SUMMARY_TOP_N,

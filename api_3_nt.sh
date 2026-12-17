@@ -58,21 +58,43 @@ while IFS= read -r -d '' conllu; do
 
     # The client's exit code says why it stopped (api_util/lindat_errors.py, issue #41):
     # 6 NameTag did not answer, 7 it timed out, 8 it refused the request. Passed on unchanged.
+    # A CoNLL-U over NAMETAG_CHUNK_BYTES goes in requests of whole sentences; the client writes how
+    # many to $requests_file, for the `split` note below.
+    requests_file=$(mktemp)
     rc=0
     python3 api_util/call_nametag.py \
-        --input      "$conllu" \
-        --model      "$MODEL_NAMETAG" \
-        --output-dir "$out_dir" \
-        --url        "$NAMETAG_URL" \
-        --timeout    "$TIMEOUT" \
-        --retries    "$MAX_RETRIES" || rc=$?
+        --input        "$conllu" \
+        --model        "$MODEL_NAMETAG" \
+        --output-dir   "$out_dir" \
+        --url          "$NAMETAG_URL" \
+        --timeout      "$TIMEOUT" \
+        --retries      "$MAX_RETRIES" \
+        --requests-out "$requests_file" || rc=$?
     if [ "$rc" -eq 0 ]; then
+        n_requests=1
+        chunk_bytes=""
+        if [ -s "$requests_file" ]; then
+            read -r n_requests chunk_bytes < "$requests_file"
+        fi
+        rm -f "$requests_file"
+        # A CoNLL-U over the byte limit was tagged in full, in several requests: a `split` note
+        # (atrium-project#53/#84; never a cut), as stage 2 records UDPipe's chunks.
+        if [ "$n_requests" -gt 1 ]; then
+            python3 atrium_paradata.py note-limit \
+                --state  "$PARA_STATE" \
+                --limit  nametag_chunk_bytes \
+                --value  "$chunk_bytes" \
+                --effect split \
+                --count  "$n_requests" \
+                --detail "a CoNLL-U over the byte limit was sent to NameTag in requests of whole sentences"
+        fi
         n_pages=$(find "$out_dir" -maxdepth 1 -name '*.tsv' 2>/dev/null | wc -l)
         READ_FILES+=("$conllu")
         WRITTEN_FILES+=("$out_dir")
         python3 atrium_paradata.py success \
             --state "$PARA_STATE" --type tsv --count "$n_pages"
     else
+        rm -f "$requests_file"
         # P1 FIX: Log the failure and exit immediately to halt the pipeline
         # 6, 7 and 8 travel on; anything else (an empty run, a crash, a usage error) stays 1.
         case "$rc" in

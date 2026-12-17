@@ -73,6 +73,11 @@ which annotates named entities directly in the syntax trees. It writes them page
 files, in order. The pages come from the rows file. The tags are the labels of the configured NameTag model
 (`MODEL_NAMETAG`). The default multilingual model gives OntoNotes 5; the Czech one gives
 [CNEC 2.0](https://ufal.mff.cuni.cz/~strakova/cnec2.0/ne-type-hierarchy.pdf).
+A CoNLL-U over `NAMETAG_CHUNK_BYTES` (1 MB by default) goes to NameTag in several requests, each of whole sentences,
+and their results are joined in order: the document is tagged in full, and the run's paradata carry a `split` note.
+NameTag refused a whole long report in one request (HTTP 400 on 3.8 and 8.1 MB, cluster run of 16 December).
+NameTag tags surface tokens: a Czech contraction such as *aby* (UDPipe's *aby* + *by*) is one row of its answer,
+and stage 4 gives both words its tag.
 
 ### 4. Merge, statistics and TEITOK
 
