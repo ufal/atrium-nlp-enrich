@@ -11,8 +11,8 @@ keywords:
   - "lemmatisation"
   - "morphological tagging"
   - "named-entity recognition"
-version: "2.1.0-beta"
-date-released: "2026-12-15"
+version: "2.1.1-beta"
+date-released: "2026-12-21"
 authors:
   - family-names: "Lutsai"
     given-names: "Kateryna"
